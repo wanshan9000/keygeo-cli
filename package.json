@@ -1,10 +1,14 @@
 {
   "name": "keygeo-cli",
   "version": "0.2.0",
-  "description": "Open-source Chinese GEO (Generative Engine Optimization) CLI, local stdio MCP server & Agent Skill by Qinghe Chuangxiang KeyGEO (青禾创想 KeyGEO).",
+  "description": "免费开源的 GEO 检测工具 & CLI / MCP Server | Free open-source Chinese GEO (Generative Engine Optimization) checker, AI SEO audit, IndexNow & Baidu push CLI by Qinghe Chuangxiang KeyGEO.",
   "license": "MIT",
   "author": "上海青禾创想科技有限公司 (Qinghe Chuangxiang KeyGEO)",
-  "homepage": "https://www.keygeo.cn",
+  "homepage": "https://www.keygeo.cn/geo-check",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wanshan9000/keygeo-cli.git"
+  },
   "type": "module",
   "bin": {
     "keygeo": "./dist/cli.mjs"
@@ -18,13 +22,25 @@
   "engines": {
     "node": ">=20.0.0"
   },
+  "scripts": {
+    "build": "node scripts/build.mjs"
+  },
   "keywords": [
     "geo",
+    "geo-checker",
     "generative-engine-optimization",
+    "ai-seo",
+    "aeo",
     "ai-search",
+    "ai-crawler",
+    "llms-txt",
     "seo",
+    "seo-audit",
     "mcp",
+    "mcp-server",
     "agent-skill",
+    "indexnow",
+    "baidu-seo",
     "deepseek",
     "doubao",
     "kimi",
