@@ -4358,6 +4358,355 @@ var init_dist = __esm({
   }
 });
 
+// src/cli-errors.ts
+import { randomBytes } from "node:crypto";
+
+// src/safe-http.ts
+import { lookup } from "node:dns/promises";
+import { isIP } from "node:net";
+var CLI_USER_AGENT = "KeyGEO-CLI/1.0 (+https://www.keygeo.cn)";
+var MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+var MAX_REDIRECT_HOPS = 5;
+var SafeHttpError = class extends Error {
+  code;
+  constructor(code, message) {
+    super(message);
+    this.name = "SafeHttpError";
+    this.code = code;
+  }
+};
+var BLOCKED_METADATA_HOSTS = /* @__PURE__ */ new Set([
+  "metadata.google.internal",
+  "metadata.goog",
+  "metadata.azure.internal",
+  "instance-data"
+]);
+function isLoopbackIp(ip) {
+  const lower = ip.toLowerCase();
+  if (lower === "::1" || lower === "0:0:0:0:0:0:0:1") return true;
+  if (lower.startsWith("::ffff:")) {
+    return isLoopbackIp(lower.slice(7));
+  }
+  const v4 = lower.split(".").map(Number);
+  if (v4.length === 4 && v4.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) {
+    return v4[0] === 127;
+  }
+  return false;
+}
+function isBlockedIpAddress(ip, allowLocalhost) {
+  const lower = ip.toLowerCase().trim();
+  if (lower.startsWith("::ffff:")) {
+    return isBlockedIpAddress(lower.slice(7), allowLocalhost);
+  }
+  if (isLoopbackIp(lower)) {
+    return allowLocalhost ? null : "\u9ED8\u8BA4\u7981\u6B62\u8BBF\u95EE\u672C\u673A\u56DE\u73AF\u5730\u5740\uFF08\u5982\u9700\u6D4B\u8BD5\u672C\u5730\u5F00\u53D1\u670D\u8BF7\u663E\u5F0F\u4F20\u5165 --allow-localhost\uFF09";
+  }
+  const v4 = lower.split(".").map(Number);
+  if (v4.length === 4 && v4.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) {
+    const [a, b] = v4;
+    if (a === 0) return "\u7981\u6B62\u8BBF\u95EE 0.0.0.0/8 \u4FDD\u7559\u7F51\u6BB5";
+    if (a === 10) return "\u7981\u6B62\u8BBF\u95EE\u5185\u7F51\u79C1\u6709\u5730\u5740 10.0.0.0/8";
+    if (a === 100 && b >= 64 && b <= 127) return "\u7981\u6B62\u8BBF\u95EE\u8FD0\u8425\u5546\u4FDD\u7559\u7F51\u6BB5 100.64.0.0/10";
+    if (a === 169 && b === 254) return "\u7981\u6B62\u8BBF\u95EE\u4E91\u5143\u6570\u636E\u4E0E\u94FE\u8DEF\u672C\u5730\u5730\u5740 169.254.0.0/16";
+    if (a === 172 && b >= 16 && b <= 31) return "\u7981\u6B62\u8BBF\u95EE\u5185\u7F51\u79C1\u6709\u5730\u5740 172.16.0.0/12";
+    if (a === 192 && b === 168) return "\u7981\u6B62\u8BBF\u95EE\u5185\u7F51\u79C1\u6709\u5730\u5740 192.168.0.0/16";
+    if (a === 192 && b === 0 && v4[2] === 0) return "\u7981\u6B62\u8BBF\u95EE\u4FDD\u7559\u7F51\u6BB5 192.0.0.0/24";
+    if (a >= 224) return "\u7981\u6B62\u8BBF\u95EE\u7EC4\u64AD\u6216\u4FDD\u7559\u5730\u5740";
+    return null;
+  }
+  if (lower === "::" || lower === "0:0:0:0:0:0:0:0") return "\u7981\u6B62\u8BBF\u95EE\u672A\u6307\u5B9A IPv6 \u5730\u5740";
+  if (lower.startsWith("fe80:") || lower.startsWith("fe9") || lower.startsWith("fea") || lower.startsWith("feb")) {
+    return "\u7981\u6B62\u8BBF\u95EE IPv6 \u94FE\u8DEF\u672C\u5730\u5730\u5740 fe80::/10";
+  }
+  if (lower.startsWith("fc") || lower.startsWith("fd")) {
+    return "\u7981\u6B62\u8BBF\u95EE IPv6 \u79C1\u6709\u7F51\u6BB5\u4E0E\u4E91\u5143\u6570\u636E\u5730\u5740 fc00::/7";
+  }
+  if (lower.startsWith("ff")) return "\u7981\u6B62\u8BBF\u95EE IPv6 \u7EC4\u64AD\u5730\u5740";
+  return null;
+}
+async function validateSafeTargetUrl(rawUrl, options = {}) {
+  const allowLocalhost = Boolean(options.allowLocalhost);
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    throw new SafeHttpError("INVALID_URL", "URL \u4E0D\u80FD\u4E3A\u7A7A");
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new SafeHttpError("INVALID_URL", `URL \u683C\u5F0F\u65E0\u6548\uFF1A${trimmed}`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new SafeHttpError("FORBIDDEN_PROTOCOL", `\u4EC5\u5141\u8BB8 http/https \u534F\u8BAE\uFF08\u5F53\u524D\u4E3A ${parsed.protocol}\uFF09`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new SafeHttpError("FORBIDDEN_CREDENTIALS", "\u7981\u6B62\u5728 URL \u4E2D\u5D4C\u5165\u8D26\u53F7\u6216\u5BC6\u7801");
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  if (!host) {
+    throw new SafeHttpError("INVALID_URL", "\u7F3A\u5C11\u6709\u6548\u4E3B\u673A\u540D");
+  }
+  if (BLOCKED_METADATA_HOSTS.has(host)) {
+    throw new SafeHttpError("SSRF_BLOCKED", `\u7981\u6B62\u8BBF\u95EE\u4E91\u5143\u6570\u636E\u57DF\u540D\uFF1A${host}`);
+  }
+  if (host === "localhost" || host.endsWith(".localhost")) {
+    if (!allowLocalhost) {
+      throw new SafeHttpError(
+        "SSRF_LOCALHOST_BLOCKED",
+        "\u9ED8\u8BA4\u7981\u6B62\u8BBF\u95EE localhost\uFF08\u5982\u9700\u68C0\u67E5\u672C\u5730\u5F00\u53D1\u670D\u8BF7\u663E\u5F0F\u4F20\u5165 --allow-localhost\uFF09"
+      );
+    }
+    return parsed;
+  }
+  if (host.endsWith(".internal") || host.endsWith(".local")) {
+    throw new SafeHttpError("SSRF_BLOCKED", `\u7981\u6B62\u8BBF\u95EE\u5185\u7F51\u57DF\u540D\uFF1A${host}`);
+  }
+  if (isIP(host)) {
+    const blockedReason = isBlockedIpAddress(host, allowLocalhost);
+    if (blockedReason) {
+      throw new SafeHttpError("SSRF_BLOCKED", blockedReason);
+    }
+    return parsed;
+  }
+  let resolved;
+  try {
+    resolved = await lookup(host, { all: true });
+  } catch {
+    throw new SafeHttpError("DNS_FAILED", `\u57DF\u540D\u89E3\u6790\u5931\u8D25\uFF1A${host}`);
+  }
+  if (!resolved.length) {
+    throw new SafeHttpError("DNS_FAILED", `\u672A\u89E3\u6790\u5230\u6709\u6548 IP\uFF1A${host}`);
+  }
+  for (const entry of resolved) {
+    const blockedReason = isBlockedIpAddress(entry.address, allowLocalhost);
+    if (blockedReason) {
+      throw new SafeHttpError("SSRF_BLOCKED", `${host} \u89E3\u6790\u5230\u53D7\u9650\u5730\u5740 ${entry.address}\uFF08${blockedReason}\uFF09`);
+    }
+  }
+  return parsed;
+}
+async function readBoundedText(response, maxBytes) {
+  if (!response.body) {
+    return { text: "", truncated: false };
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  let truncated = false;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      if (total + value.byteLength > maxBytes) {
+        const remain = maxBytes - total;
+        if (remain > 0) chunks.push(value.subarray(0, remain));
+        truncated = true;
+        await reader.cancel().catch(() => {
+        });
+        break;
+      }
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return { text: Buffer.concat(chunks).toString("utf8"), truncated };
+}
+async function safeCliFetch(rawUrl, options = {}) {
+  const timeoutMs = options.timeoutMs ?? 12e3;
+  const maxBytes = options.maxBytes ?? MAX_RESPONSE_BYTES;
+  const method = options.method ?? "GET";
+  const allowLocalhost = Boolean(options.allowLocalhost);
+  const userAgent = options.userAgent ?? CLI_USER_AGENT;
+  let currentUrl = (await validateSafeTargetUrl(rawUrl, { allowLocalhost })).toString();
+  for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop += 1) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const signal = options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal;
+    try {
+      const response = await fetch(currentUrl, {
+        method,
+        redirect: "manual",
+        signal,
+        headers: {
+          "User-Agent": userAgent,
+          Accept: "text/html,application/xhtml+xml,application/xml,application/json,text/plain;q=0.9,*/*;q=0.5",
+          "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"
+        }
+      });
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get("location");
+        if (location && hop < MAX_REDIRECT_HOPS) {
+          const next = new URL(location, currentUrl).toString();
+          currentUrl = (await validateSafeTargetUrl(next, { allowLocalhost })).toString();
+          await response.body?.cancel().catch(() => {
+          });
+          continue;
+        }
+      }
+      const { text, truncated } = method === "HEAD" ? { text: "", truncated: false } : await readBoundedText(response, maxBytes);
+      return {
+        url: rawUrl,
+        finalUrl: currentUrl,
+        status: response.status,
+        headers: response.headers,
+        bodyText: text,
+        truncated
+      };
+    } catch (error) {
+      if (error instanceof SafeHttpError) throw error;
+      if (controller.signal.aborted) {
+        throw new SafeHttpError("TIMEOUT", `\u8BF7\u6C42\u8D85\u65F6\uFF08${timeoutMs}ms\uFF09\uFF1A${currentUrl}`);
+      }
+      throw new SafeHttpError("FETCH_FAILED", error instanceof Error ? error.message : String(error));
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw new SafeHttpError("TOO_MANY_REDIRECTS", `\u91CD\u5B9A\u5411\u6B21\u6570\u8D85\u8FC7\u4E0A\u9650\uFF08${MAX_REDIRECT_HOPS} \u6B21\uFF09`);
+}
+
+// src/cli-errors.ts
+var KeygeoCliError = class extends Error {
+  code;
+  errClass;
+  hint;
+  constructor(options) {
+    super(options.message);
+    this.name = "KeygeoCliError";
+    this.code = options.code;
+    this.errClass = options.errClass;
+    this.hint = options.hint;
+  }
+};
+var USER_SAFE_HTTP_CODES = {
+  INVALID_URL: "\u8BF7\u68C0\u67E5\u76EE\u6807 URL \u683C\u5F0F\uFF08\u4F8B\u5982 https://example.com\uFF09\uFF0C\u6216\u4F7F\u7528 --file \u68C0\u67E5\u672C\u5730 HTML \u6587\u4EF6\u3002",
+  FORBIDDEN_PROTOCOL: "\u4EC5\u652F\u6301 http:// \u6216 https:// \u534F\u8BAE\uFF0C\u8BF7\u79FB\u9664\u975E\u6CD5\u534F\u8BAE\u5934\u540E\u91CD\u8BD5\u3002",
+  FORBIDDEN_CREDENTIALS: "\u8BF7\u79FB\u9664 URL \u4E2D\u5185\u5D4C\u7684\u7528\u6237\u540D\u4E0E\u5BC6\u7801\u51ED\u636E\u540E\u91CD\u8BD5\u3002",
+  SSRF_BLOCKED: "\u76EE\u6807\u6307\u5411\u5185\u7F51\u3001\u4FDD\u7559\u7F51\u6BB5\u6216\u4E91\u5143\u6570\u636E\u5730\u5740\uFF0C\u5DF2\u88AB SSRF \u5B89\u5168\u8FB9\u754C\u62E6\u622A\u3002",
+  SSRF_LOCALHOST_BLOCKED: "\u5982\u9700\u68C0\u67E5\u672C\u673A\u5F00\u53D1\u670D\uFF0C\u8BF7\u663E\u5F0F\u8FFD\u52A0 --allow-localhost \u53C2\u6570\u3002",
+  EMPTY_URLS: "\u8BF7\u68C0\u67E5 sitemap.xml \u4E2D\u662F\u5426\u5305\u542B\u6709\u6548 <loc> \u6761\u76EE\uFF0C\u6216\u901A\u8FC7 --urls \u4F20\u5165\u5F85\u63A8\u9001\u94FE\u63A5\u3002",
+  MIXED_ORIGINS: "\u8BF7\u786E\u4FDD\u5355\u6B21\u63A8\u9001\u6216\u626B\u63CF\u7684\u6240\u6709\u94FE\u63A5\u5C5E\u4E8E\u540C\u4E00\u7AD9\u70B9\u57DF\u540D\u3002",
+  MISSING_INDEXNOW_KEY: "\u8BF7\u901A\u8FC7 --indexnow-key \u6216\u73AF\u5883\u53D8\u91CF INDEXNOW_KEY \u63D0\u4F9B IndexNow \u5BC6\u94A5\u3002",
+  MISSING_BAIDU_TOKEN: "\u8BF7\u901A\u8FC7 --baidu-token \u6216\u73AF\u5883\u53D8\u91CF BAIDU_PUSH_TOKEN \u63D0\u4F9B\u767E\u5EA6\u63A8\u9001 token\u3002",
+  INVALID_SITEMAP_FILE: "\u8BF7\u786E\u8BA4\u672C\u5730 sitemap \u6587\u4EF6\u8DEF\u5F84\u5B58\u5728\u4E14\u5305\u542B\u6709\u6548 XML \u5185\u5BB9\u3002",
+  INVALID_PUSH_ENDPOINT: "\u63A8\u9001\u7AEF\u70B9\u5730\u5740\u65E0\u6548\uFF0C\u8BF7\u68C0\u67E5\u81EA\u5B9A\u4E49\u7AEF\u70B9\u53C2\u6570\u3002",
+  BAIDU_REJECTED: "\u8BF7\u6838\u5BF9\u767E\u5EA6\u7AD9\u957F\u5E73\u53F0\u4E2D\u8BE5\u7AD9\u70B9\u7684\u9A8C\u8BC1\u72B6\u6001\u3001token \u6709\u6548\u6027\u53CA\u5F53\u65E5\u63D0\u4EA4\u914D\u989D\u3002",
+  INDEXNOW_REJECTED: "\u8BF7\u6838\u5BF9\u7F51\u7AD9\u6839\u76EE\u5F55 /<key>.txt \u6821\u9A8C\u6587\u4EF6\u53EF\u8BBF\u95EE\u4E14\u4E0E INDEXNOW_KEY \u4E00\u81F4\u3002"
+};
+function generateErrorId() {
+  return `kg_${randomBytes(6).toString("hex")}`;
+}
+function classifyCliError(error) {
+  if (error instanceof KeygeoCliError) {
+    return {
+      code: error.code,
+      err_class: error.errClass,
+      message: error.message,
+      hint: error.hint,
+      ...error.errClass === "system" ? { error_id: generateErrorId() } : {}
+    };
+  }
+  if (error instanceof SafeHttpError) {
+    const userHint = USER_SAFE_HTTP_CODES[error.code];
+    if (userHint) {
+      return {
+        code: error.code,
+        err_class: "user",
+        message: error.message,
+        hint: userHint
+      };
+    }
+    if (error.code === "DNS_FAILED") {
+      return {
+        code: error.code,
+        err_class: "user",
+        message: error.message,
+        hint: "\u8BF7\u6838\u5BF9\u57DF\u540D\u62FC\u5199\u4E0E\u516C\u7F51 DNS \u89E3\u6790\u662F\u5426\u751F\u6548\u540E\u91CD\u8BD5\u3002"
+      };
+    }
+    if (error.code === "TIMEOUT" || error.code === "FETCH_FAILED" || error.code === "TOO_MANY_REDIRECTS") {
+      return {
+        code: error.code,
+        err_class: "system",
+        message: error.message,
+        hint: "\u76EE\u6807\u7AD9\u70B9\u6216\u7F51\u7EDC\u6682\u65F6\u4E0D\u53EF\u8FBE/\u8D85\u65F6\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u5E76\u68C0\u67E5\u7AD9\u70B9\u670D\u52A1\u3001\u9632\u706B\u5899\u6216\u91CD\u5B9A\u5411\u914D\u7F6E\u3002",
+        error_id: generateErrorId()
+      };
+    }
+  }
+  if (error && typeof error === "object" && "code" in error) {
+    const sysCode = String(error.code ?? "");
+    const rawMsg = error instanceof Error ? error.message : String(error);
+    if (sysCode === "ENOENT") {
+      return {
+        code: "FILE_NOT_FOUND",
+        err_class: "user",
+        message: `\u627E\u4E0D\u5230\u6307\u5B9A\u6587\u4EF6\uFF1A${rawMsg}`,
+        hint: "\u8BF7\u68C0\u67E5\u6587\u4EF6\u8DEF\u5F84\u62FC\u5199\u5E76\u786E\u8BA4\u6587\u4EF6\u5DF2\u5B58\u5728\u3002"
+      };
+    }
+    if (sysCode === "EACCES" || sysCode === "EPERM") {
+      return {
+        code: "FILE_PERMISSION_DENIED",
+        err_class: "user",
+        message: `\u65E0\u6743\u8BFB\u53D6\u6216\u5199\u5165\u76EE\u6807\u6587\u4EF6\uFF1A${rawMsg}`,
+        hint: "\u8BF7\u68C0\u67E5\u6587\u4EF6\u8BFB\u5199\u6743\u9650\u6216\u6539\u7528\u6709\u6743\u9650\u7684\u8F93\u51FA\u8DEF\u5F84\u3002"
+      };
+    }
+    if (sysCode === "EISDIR") {
+      return {
+        code: "PATH_IS_DIRECTORY",
+        err_class: "user",
+        message: `\u76EE\u6807\u8DEF\u5F84\u662F\u76EE\u5F55\u800C\u975E\u6587\u4EF6\uFF1A${rawMsg}`,
+        hint: "\u8BF7\u4F20\u5165\u5177\u4F53\u7684 HTML / Markdown / \u65E5\u5FD7\u6587\u4EF6\u8DEF\u5F84\uFF08\u4F8B\u5982 ./dist/index.html\uFF09\u3002"
+      };
+    }
+  }
+  const rawMessage = error instanceof Error ? error.message : String(error);
+  if (/HTTP\s+40[0134]\b|token is not valid|over quota|site init fail|not_same_site|invalid key/i.test(rawMessage)) {
+    return {
+      code: "UPSTREAM_BUSINESS_REJECTED",
+      err_class: "user",
+      message: rawMessage,
+      hint: "\u4E0A\u6E38\u63A5\u53E3\u8FD4\u56DE\u53C2\u6570/\u9274\u6743/\u914D\u989D\u7C7B\u62D2\u7EDD\uFF0C\u8BF7\u6838\u5BF9\u7AD9\u70B9\u9A8C\u8BC1\u72B6\u6001\u3001\u5BC6\u94A5\u6216\u914D\u989D\u540E\u518D\u63D0\u4EA4\u3002"
+    };
+  }
+  if (/HTTP\s+5\d\d\b|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|socket hang up/i.test(rawMessage)) {
+    return {
+      code: "UPSTREAM_SYSTEM_ERROR",
+      err_class: "system",
+      message: rawMessage,
+      hint: "\u8FDC\u7AEF\u670D\u52A1\u6216\u7F51\u7EDC\u4E34\u65F6\u5F02\u5E38\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\uFF1B\u82E5\u6301\u7EED\u590D\u73B0\u8BF7\u9644\u4E0A error_id \u6392\u67E5\u3002",
+      error_id: generateErrorId()
+    };
+  }
+  return {
+    code: "INTERNAL_ERROR",
+    err_class: "system",
+    message: rawMessage || "\u53D1\u751F\u672A\u77E5\u9519\u8BEF",
+    hint: "\u8BF7\u7A0D\u540E\u91CD\u8BD5\uFF1B\u5982\u7A33\u5B9A\u590D\u73B0\uFF0C\u8BF7\u643A\u5E26 error_id \u5728 https://github.com/wanshan9000/keygeo-cli \u63D0\u4EA4 Issue\u3002",
+    error_id: generateErrorId()
+  };
+}
+function formatCliErrorJson(structured) {
+  return JSON.stringify({ ok: false, error: structured }, null, 2);
+}
+function formatCliErrorText(structured) {
+  if (structured.err_class === "user") {
+    return [
+      `\u9519\u8BEF [${structured.code}]\uFF08\u7528\u6237\u4FA7\u53EF\u4FEE\u590D\uFF09\uFF1A${structured.message}`,
+      `\u5EFA\u8BAE\u5904\u7406\uFF1A${structured.hint}`
+    ].join("\n");
+  }
+  return [
+    `\u9519\u8BEF [${structured.code}]\uFF08\u7CFB\u7EDF/\u7F51\u7EDC\u5F02\u5E38 \xB7 error_id=${structured.error_id ?? "unknown"}\uFF09\uFF1A${structured.message}`,
+    `\u5EFA\u8BAE\u5904\u7406\uFF1A${structured.hint}`
+  ].join("\n");
+}
+
 // src/log-analyzer.ts
 import { createReadStream } from "node:fs";
 import { createInterface } from "node:readline";
@@ -4431,8 +4780,8 @@ function parseJsonLogLine(line) {
     const referer = String(
       obj.ClientRequestReferer ?? obj.http_referer ?? obj.referer ?? obj.referrer ?? ""
     ).slice(0, 512);
-    const { path: path2, queryString } = normalizePath(rawUri);
-    return { format: "json", path: path2, queryString, status, referer, userAgent };
+    const { path: path4, queryString } = normalizePath(rawUri);
+    return { format: "json", path: path4, queryString, status, referer, userAgent };
   } catch {
     return null;
   }
@@ -4467,10 +4816,10 @@ function parseNginxCombinedLine(line) {
       }
     }
   }
-  const { path: path2, queryString } = normalizePath(rawUri);
+  const { path: path4, queryString } = normalizePath(rawUri);
   return {
     format: "nginx",
-    path: path2,
+    path: path4,
     queryString,
     status,
     referer: referer === "-" ? "" : referer.slice(0, 512),
@@ -4530,7 +4879,7 @@ function incrementBoundedMap(map, key) {
   }
 }
 function topEntries(map, topN) {
-  return [...map.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, topN).map(([path2, count]) => ({ path: path2, count }));
+  return [...map.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, topN).map(([path4, count]) => ({ path: path4, count }));
 }
 async function analyzeLogStream(stream, options) {
   const topN = Math.max(1, Math.min(50, Math.floor(options.topN ?? 10)));
@@ -5175,8 +5524,12 @@ function formatDraftReviewText(input) {
   return lines.join("\n");
 }
 
-// src/mcp-stdio.ts
-import { createInterface as createInterface2 } from "node:readline";
+// src/links-scanner.ts
+import { existsSync, mkdirSync, readFileSync as readFileSync2, writeFileSync } from "node:fs";
+import path from "node:path";
+
+// ../../apps/web/lib/key-social-hub/geo-scan-site-signals.ts
+init_dist();
 
 // keygeo-oss-shim:keygeo-oss-noop-audit-logger
 var audit = async () => {
@@ -5206,7 +5559,7 @@ function badRequest(message, code = "BAD_REQUEST", details) {
 }
 
 // ../../apps/web/lib/key-social-hub/url-validator.ts
-import { isIP } from "node:net";
+import { isIP as isIP2 } from "node:net";
 var UrlRedirectLimitError = class extends ApiError {
   constructor() {
     super(403, "\u91CD\u5B9A\u5411\u6B21\u6570\u8FC7\u591A", "URL_REDIRECT_LIMIT");
@@ -5305,7 +5658,7 @@ async function validateUrl(urlString) {
     throw forbidden("\u5DF2\u62E6\u622A\u5BF9\u5185\u90E8\u4E3B\u673A\u7684\u8BBF\u95EE");
   }
   const addressHost = hostname.replace(/^\[|\]$/g, "");
-  if (isIP(addressHost) && (addressHost === "::" || PRIVATE_IP_RANGES.some((range) => range.test(addressHost)))) {
+  if (isIP2(addressHost) && (addressHost === "::" || PRIVATE_IP_RANGES.some((range) => range.test(addressHost)))) {
     throw forbidden("\u5DF2\u62E6\u622A\u5BF9\u5185\u90E8 IP \u5730\u5740\u7684\u8BBF\u95EE");
   }
   if (url.username || url.password) {
@@ -5414,7 +5767,6 @@ function describePageResponse(response, html, requestedUrl) {
 }
 
 // ../../apps/web/lib/key-social-hub/geo-scan-site-signals.ts
-init_dist();
 var THIN_CONTENT_CHARS = 200;
 var MAX_SCAN_HTML_BYTES = 1024 * 1024;
 var ICP_PATTERN = /([一-龥（）()]{4,40}?(?:股份有限公司|有限责任公司|有限公司|集团|中心|工作室))[\s　]{0,40}[一-龥]{1,3}ICP备/;
@@ -5670,6 +6022,490 @@ function extractBodyText(html) {
   tokenizer.write(html, true);
   return parts.join("").replace(WHITESPACE_RUN_RE, " ").trim();
 }
+
+// src/links-scanner.ts
+var MAX_SITEMAP_SUBLINKS = 500;
+var SKIP_STATIC_EXT_RE = /\.(?:png|jpe?g|gif|webp|avif|svg|ico|css|js|mjs|cjs|map|woff2?|ttf|eot|pdf|zip|tar|gz|rar|7z|mp4|webm|mp3|wav|xml|json|txt)$/i;
+var TRACKING_QUERY_PARAM_RE = /^(?:utm_[a-z0-9_]+|spm|from|fbclid|gclid|yclid|msclkid|bd_vid|ref_src|igshid|mc_cid|mc_eid)$/i;
+function inspectUrlHygiene(rawUrl) {
+  const reasons = [];
+  try {
+    const parsed = new URL(rawUrl);
+    if (/[A-Z]/.test(parsed.pathname)) {
+      reasons.push("\u8DEF\u5F84\u5305\u542B\u5927\u5199\u5B57\u6BCD\uFF08\u5EFA\u8BAE\u7EDF\u4E00\u5168\u5C0F\u5199\u5E76 301 \u91CD\u5B9A\u5411\uFF09");
+    }
+    const trackingParams = [];
+    for (const key of parsed.searchParams.keys()) {
+      if (TRACKING_QUERY_PARAM_RE.test(key)) {
+        trackingParams.push(key);
+      }
+    }
+    if (trackingParams.length > 0) {
+      reasons.push(`\u5305\u542B\u5197\u4F59\u8FFD\u8E2A\u53C2\u6570\uFF08${[...new Set(trackingParams)].join(", ")}\uFF09`);
+    }
+  } catch {
+  }
+  return reasons;
+}
+function extractLinksFromHtml(input) {
+  const signals = inspectHtmlDocument(input.html.slice(0, MAX_SCAN_HTML_BYTES));
+  const warnings = [];
+  let resolvedBase = null;
+  const candidateBase = input.baseUrl?.trim() || getHtmlCanonicalUrl(signals) || "";
+  if (candidateBase) {
+    try {
+      const parsed = new URL(candidateBase);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        resolvedBase = parsed;
+      }
+    } catch {
+      warnings.push(`\u57FA\u51C6 URL \u65E0\u6548\uFF08${candidateBase}\uFF09\uFF0C\u5DF2\u5FFD\u7565\u5E76\u6309\u539F\u59CB\u94FE\u63A5\u8F93\u51FA`);
+    }
+  } else {
+    warnings.push('\u672A\u63D0\u4F9B --base \u4E14\u9875\u9762\u7F3A\u5C11 <link rel="canonical">\uFF0C\u4EC5\u4FDD\u7559\u7EDD\u5BF9 HTTP(S) \u94FE\u63A5\uFF1B\u5EFA\u8BAE\u8865\u5145 --base https://example.com/ \u4EE5\u89E3\u6790\u7AD9\u5185\u76F8\u5BF9\u94FE\u63A5');
+  }
+  const sameSiteSet = /* @__PURE__ */ new Set();
+  const crossSiteSet = /* @__PURE__ */ new Set();
+  const nonCanonicalMap = /* @__PURE__ */ new Map();
+  const casePathMap = /* @__PURE__ */ new Map();
+  const addNonCanonical = (url, reason) => {
+    let set = nonCanonicalMap.get(url);
+    if (!set) {
+      set = /* @__PURE__ */ new Set();
+      nonCanonicalMap.set(url, set);
+    }
+    set.add(reason);
+  };
+  let totalAnchors = 0;
+  for (const anchor of signals.anchors) {
+    const rawHref = anchor.href.trim();
+    if (!rawHref || rawHref.startsWith("#") || /^(?:mailto:|tel:|javascript:|data:)/i.test(rawHref)) {
+      continue;
+    }
+    totalAnchors += 1;
+    let parsed;
+    try {
+      parsed = resolvedBase ? new URL(rawHref, resolvedBase) : new URL(rawHref);
+    } catch {
+      continue;
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue;
+    parsed.hash = "";
+    if (SKIP_STATIC_EXT_RE.test(parsed.pathname)) continue;
+    const normalized = parsed.pathname === "/" && !parsed.search ? `${parsed.origin}/` : `${parsed.origin}${parsed.pathname.replace(/\/+$/, "") || "/"}${parsed.search}`;
+    if (resolvedBase && parsed.origin === resolvedBase.origin) {
+      sameSiteSet.add(normalized);
+      const hygieneReasons = inspectUrlHygiene(normalized);
+      for (const reason of hygieneReasons) {
+        addNonCanonical(normalized, reason);
+      }
+      const lowerPath = parsed.pathname.toLowerCase();
+      let variants = casePathMap.get(lowerPath);
+      if (!variants) {
+        variants = /* @__PURE__ */ new Set();
+        casePathMap.set(lowerPath, variants);
+      }
+      variants.add(parsed.pathname);
+    } else if (!resolvedBase) {
+      crossSiteSet.add(normalized);
+    } else {
+      crossSiteSet.add(normalized);
+    }
+  }
+  for (const [, variants] of casePathMap.entries()) {
+    if (variants.size > 1 && resolvedBase) {
+      const list = [...variants].sort().join(" vs ");
+      for (const v of variants) {
+        addNonCanonical(`${resolvedBase.origin}${v}`, `\u540C\u7AD9\u5B58\u5728\u5927\u5C0F\u5199\u51B2\u7A81\u53CC\u8DEF\u5F84\uFF08${list}\uFF09`);
+      }
+    }
+  }
+  const allSameSite = [...sameSiteSet].sort();
+  const truncated = allSameSite.length > MAX_SITEMAP_SUBLINKS;
+  const sameSite2 = truncated ? allSameSite.slice(0, MAX_SITEMAP_SUBLINKS) : allSameSite;
+  if (truncated) {
+    warnings.push(`\u540C\u7AD9\u94FE\u63A5\u5171 ${allSameSite.length} \u6761\uFF0C\u5DF2\u622A\u65AD\u81F3\u4E0A\u9650 ${MAX_SITEMAP_SUBLINKS} \u6761\uFF0C\u5EFA\u8BAE\u88C1\u526A\u6838\u5FC3\u843D\u5730\u9875\u540E\u518D\u4E0A\u62A5`);
+  }
+  const crossSite = [...crossSiteSet].sort();
+  const nonCanonical = [...nonCanonicalMap.entries()].map(([url, reasons]) => ({ url, reasons: [...reasons] })).sort((a, b) => a.url.localeCompare(b.url));
+  return {
+    source: input.source,
+    mode: input.mode,
+    baseUrl: resolvedBase ? resolvedBase.toString() : null,
+    totalAnchors,
+    sameSiteCount: allSameSite.length,
+    crossSiteCount: crossSite.length,
+    truncated,
+    sameSite: sameSite2,
+    crossSite,
+    nonCanonical,
+    warnings
+  };
+}
+async function runKeygeoLinksScan(input) {
+  const trimmed = input.target.trim();
+  if (!trimmed) {
+    throw new KeygeoCliError({
+      code: "INVALID_ARGS",
+      errClass: "user",
+      message: "\u8BF7\u63D0\u4F9B\u5F85\u626B\u63CF\u7684\u672C\u5730 HTML \u6587\u4EF6\u8DEF\u5F84\u6216\u7EBF\u4E0A URL",
+      hint: "\u793A\u4F8B\uFF1Akeygeo links ./dist/index.html --base https://example.com/ \u6216 keygeo links https://example.com/"
+    });
+  }
+  const isUrl = /^https?:\/\//i.test(trimmed);
+  let html;
+  let mode;
+  let source;
+  let baseUrl = input.baseUrl?.trim() || null;
+  if (isUrl) {
+    mode = "url";
+    const res = await safeCliFetch(trimmed, {
+      allowLocalhost: Boolean(input.allowLocalhost),
+      timeoutMs: input.timeoutMs ?? 12e3,
+      maxBytes: MAX_SCAN_HTML_BYTES
+    });
+    if (res.status >= 400) {
+      throw new KeygeoCliError({
+        code: "TARGET_HTTP_ERROR",
+        errClass: res.status >= 500 ? "system" : "user",
+        message: `\u76EE\u6807\u9875\u9762\u8FD4\u56DE HTTP ${res.status}\uFF0C\u65E0\u6CD5\u626B\u63CF\u5B50\u94FE\uFF1A${res.finalUrl}`,
+        hint: res.status >= 500 ? "\u76EE\u6807\u7AD9\u70B9\u670D\u52A1\u7AEF\u62A5\u9519\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002" : "\u8BF7\u786E\u8BA4\u9875\u9762\u8DEF\u5F84\u5B58\u5728\u4E14\u5141\u8BB8\u516C\u5F00\u8BBF\u95EE\u3002"
+      });
+    }
+    html = res.bodyText;
+    source = res.finalUrl;
+    baseUrl = baseUrl || res.finalUrl;
+  } else {
+    mode = "file";
+    const resolvedPath = path.resolve(trimmed);
+    if (!existsSync(resolvedPath)) {
+      throw new KeygeoCliError({
+        code: "FILE_NOT_FOUND",
+        errClass: "user",
+        message: `\u672C\u5730 HTML \u6587\u4EF6\u4E0D\u5B58\u5728\uFF1A${resolvedPath}`,
+        hint: "\u8BF7\u68C0\u67E5\u6587\u4EF6\u8DEF\u5F84\u62FC\u5199\uFF0C\u6216\u4F20\u5165\u4EE5 https:// \u5F00\u5934\u7684\u7EBF\u4E0A URL\u3002"
+      });
+    }
+    html = readFileSync2(resolvedPath, "utf8");
+    source = resolvedPath;
+  }
+  const scanned = extractLinksFromHtml({
+    html,
+    source,
+    mode,
+    baseUrl
+  });
+  let writtenPath = null;
+  if (input.outFile?.trim()) {
+    const outPath = path.resolve(input.outFile.trim());
+    mkdirSync(path.dirname(outPath), { recursive: true });
+    const body = scanned.sameSite.length > 0 ? `${scanned.sameSite.join("\n")}
+` : "";
+    writeFileSync(outPath, body, "utf8");
+    writtenPath = outPath;
+  }
+  return {
+    ...scanned,
+    outFile: writtenPath
+  };
+}
+function formatLinksScanText(result2) {
+  const lines = [
+    "KeyGEO \u9875\u9762\u5B50\u94FE\u56DE\u626B\u62A5\u544A",
+    `\u6765\u6E90\uFF1A${result2.source}\uFF08\u6A21\u5F0F\uFF1A${result2.mode === "file" ? "\u672C\u5730\u6587\u4EF6" : "\u7EBF\u4E0A URL"}\uFF09`,
+    `\u57FA\u51C6\u7AD9\u70B9\uFF1A${result2.baseUrl ?? "\u672A\u6307\u5B9A"}`,
+    `\u6C47\u603B\uFF1A\u6709\u6548\u951A\u70B9 ${result2.totalAnchors} \xB7 \u540C\u7AD9\u94FE\u63A5 ${result2.sameSiteCount} \u6761 \xB7 \u8DE8\u7AD9\u5916\u94FE ${result2.crossSiteCount} \u6761 \xB7 \u89C4\u8303\u544A\u8B66 ${result2.nonCanonical.length} \u6761`,
+    ""
+  ];
+  if (result2.warnings.length > 0) {
+    lines.push("\u3010\u6CE8\u610F\u4E8B\u9879\u3011");
+    for (const w of result2.warnings) {
+      lines.push(`  ! ${w}`);
+    }
+    lines.push("");
+  }
+  if (result2.sameSite.length > 0) {
+    lines.push(`\u3010\u540C\u7AD9\u94FE\u63A5\u6E05\u5355\uFF08\u5C55\u793A ${result2.sameSite.length} \u6761\uFF09\u3011`);
+    result2.sameSite.slice(0, 30).forEach((url, idx) => {
+      lines.push(`  ${idx + 1}. ${url}`);
+    });
+    if (result2.sameSite.length > 30) {
+      lines.push(`  ... \u5176\u4F59 ${result2.sameSite.length - 30} \u6761\u8BF7\u4F7F\u7528 --json \u6216 --out \u67E5\u770B\u5B8C\u6574\u5217\u8868`);
+    }
+    lines.push("");
+  }
+  if (result2.nonCanonical.length > 0) {
+    lines.push("\u3010URL \u89C4\u8303\u544A\u8B66\uFF08\u5EFA\u8BAE\u7EDF\u4E00\u5C0F\u5199\u5E76\u6E05\u7406\u8FFD\u8E2A\u53C2\u6570\uFF09\u3011");
+    for (const item of result2.nonCanonical.slice(0, 15)) {
+      lines.push(`  ! ${item.url} \u2192 ${item.reasons.join("\uFF1B")}`);
+    }
+    lines.push("");
+  }
+  if (result2.outFile) {
+    lines.push(`\u5DF2\u5199\u51FA\u540C\u7AD9\u94FE\u63A5\u6E05\u5355\u81F3\uFF1A${result2.outFile}`);
+    lines.push("");
+  }
+  return lines.join("\n");
+}
+
+// src/mcp-stdio.ts
+import { createInterface as createInterface2 } from "node:readline";
+
+// src/search-push.ts
+import { readFileSync as readFileSync3 } from "node:fs";
+import path2 from "node:path";
+var DEFAULT_INDEXNOW_ENDPOINT = "https://api.indexnow.org/indexnow";
+var DEFAULT_BAIDU_PUSH_ENDPOINT = "http://data.zz.baidu.com/urls";
+function parseSitemapXmlUrls(xml) {
+  const urls = [];
+  const locRe = /<loc>\s*([^<\s]{1,500})\s*<\/loc>/gi;
+  let match;
+  while ((match = locRe.exec(xml)) !== null) {
+    if (match[1]) {
+      urls.push(match[1].trim().replace(/&amp;/g, "&"));
+    }
+  }
+  return urls;
+}
+function validateSameOriginUrls(rawUrls) {
+  if (!rawUrls.length) {
+    throw new SafeHttpError("EMPTY_URLS", "\u672A\u89E3\u6790\u5230\u4EFB\u4F55\u53EF\u63A8\u9001\u7684 URL\uFF0C\u8BF7\u68C0\u67E5 sitemap.xml \u6216 --urls \u53C2\u6570");
+  }
+  const seen = /* @__PURE__ */ new Set();
+  const validated = [];
+  let expectedOrigin = "";
+  let expectedHost = "";
+  for (const raw of rawUrls) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    let parsed;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      throw new SafeHttpError("INVALID_URL", `\u5B58\u5728\u65E0\u6548 URL\uFF1A${trimmed}`);
+    }
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      throw new SafeHttpError("INVALID_URL", `\u4EC5\u652F\u6301 http/https URL\uFF1A${trimmed}`);
+    }
+    if (!expectedOrigin) {
+      expectedOrigin = parsed.origin;
+      expectedHost = parsed.host;
+    } else if (parsed.origin !== expectedOrigin) {
+      throw new SafeHttpError(
+        "MIXED_ORIGINS",
+        `\u5355\u6B21\u63A8\u9001\u8981\u6C42\u6240\u6709 URL \u5C5E\u4E8E\u540C\u4E00\u7AD9\u70B9\u57DF\u540D\uFF08\u671F\u671B ${expectedOrigin}\uFF0C\u53D1\u73B0 ${parsed.origin}\uFF09`
+      );
+    }
+    const clean = parsed.toString();
+    if (!seen.has(clean)) {
+      seen.add(clean);
+      validated.push(clean);
+    }
+  }
+  if (!validated.length) {
+    throw new SafeHttpError("EMPTY_URLS", "\u672A\u89E3\u6790\u5230\u4EFB\u4F55\u6709\u6548 URL");
+  }
+  return { urls: validated, origin: expectedOrigin, host: expectedHost };
+}
+function buildBaiduPushUrl(siteOrigin, token, baseEndpoint = DEFAULT_BAIDU_PUSH_ENDPOINT) {
+  const parsed = new URL(siteOrigin);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new SafeHttpError("INVALID_SITE", `\u65E0\u6548\u767E\u5EA6\u63A8\u9001\u7AD9\u70B9\uFF1A${siteOrigin}`);
+  }
+  const cleanOrigin = `${parsed.protocol}//${parsed.host}`;
+  return `${baseEndpoint}?site=${cleanOrigin}&token=${encodeURIComponent(token.trim())}`;
+}
+function redactBaiduPushUrl(siteOrigin, baseEndpoint = DEFAULT_BAIDU_PUSH_ENDPOINT) {
+  const parsed = new URL(siteOrigin);
+  const cleanOrigin = `${parsed.protocol}//${parsed.host}`;
+  return `${baseEndpoint}?site=${cleanOrigin}&token=***`;
+}
+async function fetchWithTimeout(url, init, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function runSearchEnginePush(input) {
+  const submit = input.submit === true;
+  const timeoutMs = input.timeoutMs ?? 15e3;
+  const allowLocalhost = Boolean(input.allowLocalhost);
+  let collectedUrls = [];
+  let source = "";
+  if (input.sitemap && input.sitemap.trim()) {
+    const target = input.sitemap.trim();
+    if (/^https?:\/\//i.test(target)) {
+      const res = await safeCliFetch(target, { allowLocalhost, timeoutMs });
+      if (res.status !== 200) {
+        throw new SafeHttpError("SITEMAP_HTTP_ERROR", `\u8BFB\u53D6\u8FDC\u7AEF sitemap \u5931\u8D25\uFF1AHTTP ${res.status} (${target})`);
+      }
+      collectedUrls.push(...parseSitemapXmlUrls(res.bodyText));
+      source = res.finalUrl;
+    } else {
+      const resolved = path2.resolve(target);
+      const xml = readFileSync3(resolved, "utf8");
+      collectedUrls.push(...parseSitemapXmlUrls(xml));
+      source = resolved;
+    }
+  }
+  if (input.urls?.length) {
+    collectedUrls.push(...input.urls);
+    if (!source) source = "inline-urls";
+  }
+  const { urls, origin, host } = validateSameOriginUrls(collectedUrls);
+  const wantIndexNow = Boolean(input.indexnow || input.indexnowKey);
+  const wantBaidu = Boolean(input.baidu || input.baiduToken);
+  const effectiveIndexNow = wantIndexNow || !wantBaidu;
+  const effectiveBaidu = wantBaidu;
+  const resolvedIndexNowKey = (input.indexnowKey ?? process.env.INDEXNOW_KEY ?? "").trim();
+  const resolvedBaiduToken = (input.baiduToken ?? process.env.BAIDU_PUSH_TOKEN ?? "").trim();
+  const indexnowEndpoint = input.indexnowEndpoint ?? DEFAULT_INDEXNOW_ENDPOINT;
+  const baiduEndpointBase = input.baiduEndpoint ?? DEFAULT_BAIDU_PUSH_ENDPOINT;
+  const keyLocation = resolvedIndexNowKey ? input.indexnowKeyLocation?.trim() || `${origin}/${resolvedIndexNowKey}.txt` : null;
+  const indexnowReport = {
+    enabled: effectiveIndexNow,
+    mode: effectiveIndexNow ? submit ? "submit" : "dry_run" : "skipped",
+    endpoint: indexnowEndpoint,
+    host,
+    keyLocation,
+    keyConfigured: Boolean(resolvedIndexNowKey),
+    submittedCount: effectiveIndexNow ? urls.length : 0
+  };
+  const baiduRedacted = redactBaiduPushUrl(origin, baiduEndpointBase);
+  const baiduReport = {
+    enabled: effectiveBaidu,
+    mode: effectiveBaidu ? submit ? "submit" : "dry_run" : "skipped",
+    endpointRedacted: baiduRedacted,
+    site: origin,
+    tokenConfigured: Boolean(resolvedBaiduToken),
+    submittedCount: effectiveBaidu ? urls.length : 0
+  };
+  if (!submit) {
+    return {
+      mode: "dry_run",
+      source,
+      siteOrigin: origin,
+      host,
+      urls,
+      indexnow: indexnowReport,
+      baidu: baiduReport
+    };
+  }
+  if (effectiveIndexNow) {
+    if (!resolvedIndexNowKey || !keyLocation) {
+      throw new SafeHttpError(
+        "MISSING_INDEXNOW_KEY",
+        "\u542F\u7528 IndexNow \u63A8\u9001\u9700\u8981\u63D0\u4F9B --indexnow-key \u6216\u8BBE\u7F6E\u73AF\u5883\u53D8\u91CF INDEXNOW_KEY"
+      );
+    }
+    const payload = {
+      host,
+      key: resolvedIndexNowKey,
+      keyLocation,
+      urlList: urls
+    };
+    const res = await fetchWithTimeout(
+      indexnowEndpoint,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "User-Agent": CLI_USER_AGENT
+        },
+        body: JSON.stringify(payload)
+      },
+      timeoutMs
+    );
+    if (res.status !== 200 && res.status !== 202) {
+      const detail = (await res.text().catch(() => "")).slice(0, 240);
+      throw new SafeHttpError("INDEXNOW_PUSH_FAILED", `IndexNow \u63A8\u9001\u5931\u8D25\uFF08HTTP ${res.status}\uFF09\uFF1A${detail}`);
+    }
+    indexnowReport.status = res.status;
+  }
+  if (effectiveBaidu) {
+    if (!resolvedBaiduToken) {
+      throw new SafeHttpError(
+        "MISSING_BAIDU_TOKEN",
+        "\u542F\u7528\u767E\u5EA6 API \u63A8\u9001\u9700\u8981\u63D0\u4F9B --baidu-token \u6216\u8BBE\u7F6E\u73AF\u5883\u53D8\u91CF BAIDU_PUSH_TOKEN"
+      );
+    }
+    const endpoint = buildBaiduPushUrl(origin, resolvedBaiduToken, baiduEndpointBase);
+    const res = await fetchWithTimeout(
+      endpoint,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "text/plain",
+          "User-Agent": CLI_USER_AGENT
+        },
+        body: `${urls.join("\n")}
+`
+      },
+      timeoutMs
+    );
+    const text = await res.text().catch(() => "");
+    if (res.status !== 200) {
+      throw new SafeHttpError(
+        "BAIDU_PUSH_FAILED",
+        `\u767E\u5EA6 API \u63A8\u9001\u5931\u8D25\uFF08HTTP ${res.status}\uFF0C${baiduRedacted}\uFF09\uFF1A${text.slice(0, 240)}`
+      );
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      throw new SafeHttpError("BAIDU_PUSH_FAILED", `\u767E\u5EA6 API \u8FD4\u56DE\u975E JSON \u54CD\u5E94\uFF08${baiduRedacted}\uFF09`);
+    }
+    const successCount = Number(parsed.success ?? 0);
+    const notSameSite = parsed.not_same_site ?? [];
+    const notValid = parsed.not_valid ?? [];
+    if (notSameSite.length > 0 || notValid.length > 0 || successCount !== urls.length) {
+      throw new SafeHttpError(
+        "BAIDU_PUSH_INCOMPLETE",
+        `\u767E\u5EA6 API \u63A8\u9001\u672A\u5168\u90E8\u6210\u529F\uFF08${baiduRedacted}\uFF09\uFF1Asuccess=${successCount}/${urls.length}\uFF0Cnot_same_site=${notSameSite.length}\uFF0Cnot_valid=${notValid.length}\uFF0Cremain=${parsed.remain ?? "unknown"}`
+      );
+    }
+    baiduReport.status = res.status;
+    baiduReport.success = successCount;
+    baiduReport.remain = typeof parsed.remain === "number" ? parsed.remain : null;
+  }
+  return {
+    mode: "submit",
+    source,
+    siteOrigin: origin,
+    host,
+    urls,
+    indexnow: indexnowReport,
+    baidu: baiduReport
+  };
+}
+function formatSearchPushText(report) {
+  const lines = [
+    `KeyGEO \u591A\u5F15\u64CE\u4E3B\u52A8\u63A8\u9001\u62A5\u544A\uFF08${report.mode === "submit" ? "\u5DF2\u6267\u884C\u63A8\u9001" : "Dry-Run \u9884\u89C8\uFF0C\u672A\u53D1\u5916\u90E8\u8BF7\u6C42"}\uFF09`,
+    `\u7AD9\u70B9\uFF1A${report.siteOrigin} \xB7 \u6765\u6E90\uFF1A${report.source} \xB7 \u89C4\u8303\u94FE\u63A5\uFF1A${report.urls.length} \u6761`,
+    ""
+  ];
+  if (report.indexnow.enabled) {
+    lines.push(
+      `\u3010IndexNow\uFF08Bing / ChatGPT Search / Yandex\uFF09\u3011${report.indexnow.mode === "submit" ? `\u2713 HTTP ${report.indexnow.status}\uFF0C\u5DF2\u63A8\u9001 ${report.indexnow.submittedCount} \u6761` : `\xB7 \u9884\u89C8\u5C31\u7EEA\uFF08${report.indexnow.submittedCount} \u6761\uFF0Ckey \u5DF2\u914D\u7F6E\uFF1A${report.indexnow.keyConfigured ? "\u662F" : "\u5426"}\uFF0C\u52A0 --submit \u6B63\u5F0F\u63A8\u9001\uFF09`}`
+    );
+  }
+  if (report.baidu.enabled) {
+    lines.push(
+      `\u3010\u767E\u5EA6\u666E\u901A\u6536\u5F55 API\uFF08\u6587\u5FC3\u751F\u6001\uFF09\u3011${report.baidu.mode === "submit" ? `\u2713 HTTP ${report.baidu.status}\uFF0C\u6210\u529F ${report.baidu.success}/${report.baidu.submittedCount} \u6761\uFF0C\u4ECA\u65E5\u4F59\u91CF ${report.baidu.remain ?? "\u672A\u77E5"}` : `\xB7 \u9884\u89C8\u5C31\u7EEA\uFF08${report.baidu.submittedCount} \u6761\uFF0Ctoken \u5DF2\u914D\u7F6E\uFF1A${report.baidu.tokenConfigured ? "\u662F" : "\u5426"}\uFF0C\u63A5\u53E3 ${report.baidu.endpointRedacted}\uFF0C\u52A0 --submit \u6B63\u5F0F\u63A8\u9001\uFF09`}`
+    );
+  }
+  lines.push("");
+  lines.push("\u2014 \u7531\u9752\u79BE\u521B\u60F3 KeyGEO\uFF08\u4E0A\u6D77\u9752\u79BE\u521B\u60F3\u79D1\u6280\u6709\u9650\u516C\u53F8\uFF09\u5F00\u6E90 \xB7 https://www.keygeo.cn");
+  return lines.join("\n");
+}
+
+// src/website-audit.ts
+import { existsSync as existsSync2, readFileSync as readFileSync4 } from "node:fs";
+import path3 from "node:path";
 
 // ../../apps/web/lib/key-social-hub/geo/source-access-challenge.ts
 function isSourceAccessChallenge(value) {
@@ -9202,16 +10038,16 @@ var MatcherView = class {
    * @returns {string|undefined}
    */
   getCurrentTag() {
-    const path2 = this._matcher.path;
-    return path2.length > 0 ? path2[path2.length - 1].tag : void 0;
+    const path4 = this._matcher.path;
+    return path4.length > 0 ? path4[path4.length - 1].tag : void 0;
   }
   /**
    * Get current namespace.
    * @returns {string|undefined}
    */
   getCurrentNamespace() {
-    const path2 = this._matcher.path;
-    return path2.length > 0 ? path2[path2.length - 1].namespace : void 0;
+    const path4 = this._matcher.path;
+    return path4.length > 0 ? path4[path4.length - 1].namespace : void 0;
   }
   /**
    * Get current node's attribute value.
@@ -9219,9 +10055,9 @@ var MatcherView = class {
    * @returns {*}
    */
   getAttrValue(attrName) {
-    const path2 = this._matcher.path;
-    if (path2.length === 0) return void 0;
-    return path2[path2.length - 1].values?.[attrName];
+    const path4 = this._matcher.path;
+    if (path4.length === 0) return void 0;
+    return path4[path4.length - 1].values?.[attrName];
   }
   /**
    * Check if current node has an attribute.
@@ -9229,9 +10065,9 @@ var MatcherView = class {
    * @returns {boolean}
    */
   hasAttr(attrName) {
-    const path2 = this._matcher.path;
-    if (path2.length === 0) return false;
-    const current = path2[path2.length - 1];
+    const path4 = this._matcher.path;
+    if (path4.length === 0) return false;
+    const current = path4[path4.length - 1];
     return current.values !== void 0 && attrName in current.values;
   }
   /**
@@ -9257,18 +10093,18 @@ var MatcherView = class {
    * @returns {number}
    */
   getPosition() {
-    const path2 = this._matcher.path;
-    if (path2.length === 0) return -1;
-    return path2[path2.length - 1].position ?? 0;
+    const path4 = this._matcher.path;
+    if (path4.length === 0) return -1;
+    return path4[path4.length - 1].position ?? 0;
   }
   /**
    * Get current node's repeat counter (occurrence count of this tag name).
    * @returns {number}
    */
   getCounter() {
-    const path2 = this._matcher.path;
-    if (path2.length === 0) return -1;
-    return path2[path2.length - 1].counter ?? 0;
+    const path4 = this._matcher.path;
+    if (path4.length === 0) return -1;
+    return path4[path4.length - 1].counter ?? 0;
   }
   /**
    * Get current node's sibling index (alias for getPosition).
@@ -11223,8 +12059,8 @@ function sameUrl(a, b) {
   const norm = (raw) => {
     try {
       const u = new URL(raw);
-      const path2 = u.pathname.length > 1 && u.pathname.endsWith("/") ? u.pathname.slice(0, -1) : u.pathname;
-      return `${u.host.toLowerCase()}${path2 === "/" ? "" : path2}${u.search}`;
+      const path4 = u.pathname.length > 1 && u.pathname.endsWith("/") ? u.pathname.slice(0, -1) : u.pathname;
+      return `${u.host.toLowerCase()}${path4 === "/" ? "" : path4}${u.search}`;
     } catch {
       return raw.trim().replace(/\/$/, "");
     }
@@ -12191,14 +13027,28 @@ function evaluateTlsBaiduCompatibility(probe) {
   }
   if (probe.keyType === "ecdsa") {
     const certDesc = [probe.issuerCn, probe.curve ?? (probe.bits ? `ECDSA-${probe.bits}` : "ECDSA"), probe.cipherName].filter(Boolean).join(" / ");
+    const summary = `\u68C0\u6D4B\u5230\u7EAF ECDSA \u8BC1\u4E66\uFF08${certDesc}\uFF09\uFF0C\u767E\u5EA6\u641C\u7D22\u8D44\u6E90\u5E73\u53F0\u9A8C\u8BC1\u5668\u4E0E\u90E8\u5206\u65E7\u7248\u56FD\u5185\u722C\u866B\u53EF\u80FD\u63E1\u624B\u5931\u8D25\u5E76\u62A5\u201C\u65E0\u6CD5\u8FDE\u63A5\u5230\u60A8\u7F51\u7AD9\u7684\u670D\u52A1\u5668\u201D`;
+    const recommendation = "\u5EFA\u8BAE\u5728 Caddy \u5BF9\u5E94\u7AD9\u70B9\u5757\u6DFB\u52A0 tls { key_type rsa2048 }\uFF08\u6216\u5728 Nginx/CDN \u6539\u7528 RSA 2048 / RSA+ECDSA \u53CC\u8BC1\u4E66\uFF09\u540E\u91CD\u65B0\u7B7E\u53D1\u8BC1\u4E66\uFF0C\u53EF\u540C\u65F6\u517C\u5BB9\u767E\u5EA6\u3001\u5934\u6761\u3001\u641C\u72D7\u3001Google \u4E0E Bing\u3002";
     return {
       key: "tls_baidu_rsa",
       title: "\u767E\u5EA6 HTTPS \u8BC1\u4E66\u517C\u5BB9\u6027\uFF08RSA vs ECDSA\uFF09",
       status: "warn",
       severity: "p1",
-      summary: `\u68C0\u6D4B\u5230\u7EAF ECDSA \u8BC1\u4E66\uFF08${certDesc}\uFF09\uFF0C\u767E\u5EA6\u641C\u7D22\u8D44\u6E90\u5E73\u53F0\u9A8C\u8BC1\u5668\u4E0E\u90E8\u5206\u65E7\u7248\u56FD\u5185\u722C\u866B\u53EF\u80FD\u63E1\u624B\u5931\u8D25\u5E76\u62A5\u201C\u65E0\u6CD5\u8FDE\u63A5\u5230\u60A8\u7F51\u7AD9\u7684\u670D\u52A1\u5668\u201D`,
-      recommendation: "\u5EFA\u8BAE\u5728 Caddy \u5BF9\u5E94\u7AD9\u70B9\u5757\u6DFB\u52A0 tls { key_type rsa2048 }\uFF08\u6216\u5728 Nginx/CDN \u6539\u7528 RSA 2048 / RSA+ECDSA \u53CC\u8BC1\u4E66\uFF09\u540E\u91CD\u65B0\u7B7E\u53D1\u8BC1\u4E66\uFF0C\u53EF\u540C\u65F6\u517C\u5BB9\u767E\u5EA6\u3001\u5934\u6761\u3001\u641C\u72D7\u3001Google \u4E0E Bing\u3002",
-      details: { ...probe }
+      summary,
+      recommendation,
+      details: { ...probe },
+      actionableIssues: [
+        {
+          rule: "tls_baidu_rsa",
+          severity: "p1",
+          source: "homepage",
+          url: "",
+          desc: summary,
+          fix: recommendation,
+          impact: "\u6D89\u53CA\u7F51\u5173/CDN TLS \u8BC1\u4E66\u914D\u7F6E\u91CD\u7B7E\uFF0C\u4E0D\u5F71\u54CD\u9875\u9762\u4EE3\u7801\u4E0E\u4E1A\u52A1\u529F\u80FD",
+          autoFixScope: "server_config"
+        }
+      ]
     };
   }
   if (probe.keyType === "rsa") {
@@ -12270,47 +13120,155 @@ function detectRepeatedTitlePhrase(title) {
   }
   return null;
 }
-function evaluateTdkAndKeywords(html, existingSignals) {
+function calculateDisplayByteLength(text) {
+  let bytes = 0;
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0;
+    bytes += code <= 127 ? 1 : 2;
+  }
+  return bytes;
+}
+var PLACEHOLDER_TITLE_EXACT = /* @__PURE__ */ new Set([
+  "untitled",
+  "untitled document",
+  "\u672A\u547D\u540D",
+  "\u672A\u547D\u540D\u6587\u6863",
+  "document",
+  "index",
+  "home",
+  "homepage",
+  "welcome",
+  "vite app",
+  "vite + react",
+  "vite + vue",
+  "react app",
+  "create next app",
+  "vue app",
+  "nuxt",
+  "new page",
+  "test",
+  "demo"
+]);
+function isPlaceholderTitle(title) {
+  const normalized = title.trim().replace(/\s+/g, " ").toLowerCase();
+  if (!normalized) return true;
+  if (PLACEHOLDER_TITLE_EXACT.has(normalized)) return true;
+  if (/^[a-z0-9._-]+\.(?:html?|php|jsp|aspx)$/i.test(normalized)) return true;
+  return false;
+}
+function evaluateTdkAndKeywords(html, existingSignals, options = {}) {
   const signals = existingSignals ?? inspectHtmlDocument(html);
   const title = (signals.title ?? "").trim();
+  const titleBytes = calculateDisplayByteLength(title);
   const h1 = (signals.headings.find((h) => h.level === 1)?.text ?? "").trim();
   const keywordsRaw = (getHtmlMetaContent(signals, "keywords") ?? "").trim();
   const keywordsList = keywordsRaw ? splitMetaKeywords(keywordsRaw) : [];
   const applicableDevice = (getHtmlMetaContent(signals, "applicable-device") ?? "").trim();
   const isChinesePage = /[\u4e00-\u9fa5]{10,}/.test(signals.bodyText || title);
+  const issueSource = options.source ?? "homepage";
+  const issueUrl = options.url ?? "";
   const warnings = [];
   const suggestions = [];
-  if (title.length > 42) {
-    warnings.push(`<title> \u504F\u957F\uFF08${title.length} \u5B57\u7B26\uFF0C\u641C\u7D22\u7ED3\u679C\u6613\u88AB\u622A\u65AD\uFF09`);
-    suggestions.push("\u5EFA\u8BAE\u5C06 <title> \u7CBE\u7B80\u81F3 25\u201336 \u4E2A\u5B57\u7B26\uFF0C\u5C06\u6700\u6838\u5FC3\u7684\u7528\u6237\u641C\u7D22\u8BCD\u524D\u7F6E");
+  const actionableIssues = [];
+  if (title && isPlaceholderTitle(title)) {
+    const desc = `\u9875\u9762 <title> \u4E3A\u9ED8\u8BA4\u5360\u4F4D\u540D\u6216\u7EAF\u6587\u4EF6\u540D\uFF08\u201C${title}\u201D\uFF09\uFF0C\u4F1A\u4E25\u91CD\u5F71\u54CD\u767E\u5EA6\u4E0E AI \u6458\u8981\u8BC6\u522B`;
+    const fix = "\u5C06 <title> \u66FF\u6362\u4E3A\u5305\u542B\u300C\u6838\u5FC3\u4EA7\u54C1/\u670D\u52A1\u540D + \u54C1\u724C\u540D\u300D\u7684\u771F\u5B9E\u4E2D\u6587\u6807\u9898\uFF08\u2264 32 \u6C49\u5B57 / 64 \u5B57\u8282\uFF09";
+    warnings.push(desc);
+    suggestions.push(fix);
+    actionableIssues.push({
+      rule: "title_placeholder",
+      severity: "p1",
+      source: issueSource,
+      url: issueUrl,
+      desc,
+      fix,
+      impact: "\u4EC5\u66F4\u65B0 <head> \u4E2D\u7684 <title>\uFF0C\u4E0D\u5F71\u54CD\u9875\u9762\u529F\u80FD\u4E0E\u6837\u5F0F",
+      autoFixScope: "head_meta_only"
+    });
+  } else if (titleBytes > 64) {
+    const desc = `<title> \u504F\u957F\uFF08${titleBytes} \u663E\u793A\u5B57\u8282 / ${title.length} \u5B57\u7B26\uFF0C\u8D85\u8FC7\u767E\u5EA6 64 \u5B57\u8282 / 32 \u6C49\u5B57\u63A8\u8350\u4E0A\u9650\uFF0C\u641C\u7D22\u7ED3\u679C\u6613\u88AB\u622A\u65AD\uFF09`;
+    const fix = "\u5EFA\u8BAE\u5C06 <title> \u7CBE\u7B80\u81F3 \u2264 64 \u663E\u793A\u5B57\u8282\uFF08\u7EA6 32 \u4E2A\u6C49\u5B57\u5185\uFF09\uFF0C\u5C06\u6700\u6838\u5FC3\u7684\u7528\u6237\u641C\u7D22\u8BCD\u524D\u7F6E";
+    warnings.push(desc);
+    suggestions.push(fix);
+    actionableIssues.push({
+      rule: "title_byte_length",
+      severity: "p1",
+      source: issueSource,
+      url: issueUrl,
+      desc,
+      fix,
+      impact: "\u4EC5\u66F4\u65B0 <head> \u4E2D\u7684 <title>\uFF0C\u4E0D\u5F71\u54CD\u9875\u9762\u529F\u80FD\u4E0E\u6837\u5F0F",
+      autoFixScope: "head_meta_only"
+    });
   }
   const repeatedPhrase = title ? detectRepeatedTitlePhrase(title) : null;
   if (repeatedPhrase) {
-    warnings.push(`<title> \u4E2D\u201C${repeatedPhrase}\u201D\u91CD\u590D\u51FA\u73B0 \u22653 \u6B21\uFF0C\u5B58\u5728\u767E\u5EA6\u6E05\u98CE\u7B97\u6CD5\u5224\u4F5C\u6807\u9898\u5806\u780C\u7684\u98CE\u9669`);
-    suggestions.push(`\u5408\u5E76 <title> \u4E2D\u91CD\u590D\u51FA\u73B0\u7684\u201C${repeatedPhrase}\u201D\uFF0C\u4FDD\u6301\u81EA\u7136\u901A\u987A`);
+    const desc = `<title> \u4E2D\u201C${repeatedPhrase}\u201D\u91CD\u590D\u51FA\u73B0 \u22653 \u6B21\uFF0C\u5B58\u5728\u767E\u5EA6\u6E05\u98CE\u7B97\u6CD5\u5224\u4F5C\u6807\u9898\u5806\u780C\u7684\u98CE\u9669`;
+    const fix = `\u5408\u5E76 <title> \u4E2D\u91CD\u590D\u51FA\u73B0\u7684\u201C${repeatedPhrase}\u201D\uFF0C\u4FDD\u6301\u81EA\u7136\u901A\u987A`;
+    warnings.push(desc);
+    suggestions.push(fix);
+    actionableIssues.push({
+      rule: "title_keyword_stuffing",
+      severity: "p1",
+      source: issueSource,
+      url: issueUrl,
+      desc,
+      fix,
+      impact: "\u4EC5\u66F4\u65B0 <head> \u4E2D\u7684 <title>\uFF0C\u4E0D\u5F71\u54CD\u9875\u9762\u529F\u80FD\u4E0E\u6837\u5F0F",
+      autoFixScope: "head_meta_only"
+    });
   }
   if (keywordsList.length > 10 || keywordsRaw.length > 130) {
-    warnings.push(
-      `meta keywords \u5806\u780C\u4E86 ${keywordsList.length} \u4E2A\u8BCD\uFF08${keywordsRaw.length} \u5B57\u7B26\uFF09\uFF0CBing \u5DF2\u660E\u786E\u5C06\u8D85\u957F\u5806\u780C\u89C6\u4E3A\u6F5C\u5728\u5783\u573E\u4FE1\u53F7\uFF0CGoogle \u4E0E\u767E\u5EA6\u4EA6\u4E0D\u7ED9\u6392\u540D\u52A0\u6743`
-    );
-    suggestions.push(
-      '\u5C06 <meta name="keywords"> \u7CBE\u7B80\u81F3 5\u20138 \u4E2A\u6838\u5FC3\u8BCD\uFF1B\u5176\u4F59\u9AD8\u610F\u56FE\u957F\u5C3E\u8BCD\u6539\u5199\u5165\u9875\u9762\u6B63\u6587\u3001\u526F\u6807\u9898\u548C FAQ'
-    );
+    const desc = `meta keywords \u5806\u780C\u4E86 ${keywordsList.length} \u4E2A\u8BCD\uFF08${keywordsRaw.length} \u5B57\u7B26\uFF09\uFF0CBing \u5DF2\u660E\u786E\u5C06\u8D85\u957F\u5806\u780C\u89C6\u4E3A\u6F5C\u5728\u5783\u573E\u4FE1\u53F7\uFF0CGoogle \u4E0E\u767E\u5EA6\u4EA6\u4E0D\u7ED9\u6392\u540D\u52A0\u6743`;
+    const fix = '\u5C06 <meta name="keywords"> \u7CBE\u7B80\u81F3 5\u20138 \u4E2A\u6838\u5FC3\u8BCD\uFF1B\u5176\u4F59\u9AD8\u610F\u56FE\u957F\u5C3E\u8BCD\u6539\u5199\u5165\u9875\u9762\u6B63\u6587\u3001\u526F\u6807\u9898\u548C FAQ';
+    warnings.push(desc);
+    suggestions.push(fix);
+    actionableIssues.push({
+      rule: "meta_keywords_stuffing",
+      severity: "p1",
+      source: issueSource,
+      url: issueUrl,
+      desc,
+      fix,
+      impact: "\u4EC5\u66F4\u65B0 <head> \u4E2D\u7684 meta keywords\uFF0C\u4E0D\u5F71\u54CD\u9875\u9762\u529F\u80FD",
+      autoFixScope: "head_meta_only"
+    });
   }
-  if (title && h1) {
+  if (title && h1 && !isPlaceholderTitle(title)) {
     const titleTerms = extractMeaningfulTerms(title);
     const h1Lower = h1.toLowerCase();
     const matched = titleTerms.filter((term) => h1Lower.includes(term));
     if (titleTerms.length >= 2 && matched.length === 0) {
-      warnings.push(`\u9996\u9875 <title> \u4E0E <h1> \u7F3A\u5C11\u5171\u540C\u6838\u5FC3\u8BCD\uFF08H1\uFF1A\u201C${h1.slice(0, 32)}\u201D\uFF09\uFF0C\u9875\u9762\u4E3B\u9898\u805A\u7126\u5EA6\u504F\u5F31`);
-      suggestions.push("\u5EFA\u8BAE\u5728 <h1> \u4E2D\u81EA\u7136\u5305\u542B 1\u20132 \u4E2A\u4E0E <title> \u4E00\u81F4\u7684\u6838\u5FC3\u4E1A\u52A1\u641C\u7D22\u8BCD\uFF0C\u4E0D\u8981\u53EA\u5199\u62BD\u8C61\u54C1\u724C\u53E3\u53F7");
+      const desc = `\u9996\u9875 <title> \u4E0E <h1> \u7F3A\u5C11\u5171\u540C\u6838\u5FC3\u8BCD\uFF08H1\uFF1A\u201C${h1.slice(0, 32)}\u201D\uFF09\uFF0C\u9875\u9762\u4E3B\u9898\u805A\u7126\u5EA6\u504F\u5F31`;
+      const fix = "\u5EFA\u8BAE\u5728 <h1> \u4E2D\u81EA\u7136\u5305\u542B 1\u20132 \u4E2A\u4E0E <title> \u4E00\u81F4\u7684\u6838\u5FC3\u4E1A\u52A1\u641C\u7D22\u8BCD\uFF0C\u4E0D\u8981\u53EA\u5199\u62BD\u8C61\u54C1\u724C\u53E3\u53F7";
+      warnings.push(desc);
+      suggestions.push(fix);
+      actionableIssues.push({
+        rule: "title_h1_mismatch",
+        severity: "p1",
+        source: issueSource,
+        url: issueUrl,
+        desc,
+        fix,
+        impact: "\u4EC5\u5FAE\u8C03\u9996\u5C4F\u4E3B\u6807\u9898\u6587\u6848\uFF0C\u4E0D\u6539\u9875\u9762\u4EA4\u4E92\u903B\u8F91",
+        autoFixScope: "dom_structure"
+      });
     }
   }
   const missingApplicableDevice = isChinesePage && !applicableDevice;
   if (missingApplicableDevice) {
-    suggestions.push(
-      '\u4E2D\u6587\u54CD\u5E94\u5F0F\u7AD9\u70B9\u5EFA\u8BAE\u5728 <head> \u8865\u5145 <meta name="applicable-device" content="pc,mobile" /> \u4FBF\u4E8E\u767E\u5EA6\u8BC6\u522B\u9002\u914D\u7C7B\u578B'
-    );
+    const fix = '\u4E2D\u6587\u54CD\u5E94\u5F0F\u7AD9\u70B9\u5EFA\u8BAE\u5728 <head> \u8865\u5145 <meta name="applicable-device" content="pc,mobile" /> \u4FBF\u4E8E\u767E\u5EA6\u8BC6\u522B\u9002\u914D\u7C7B\u578B';
+    suggestions.push(fix);
+    actionableIssues.push({
+      rule: "meta_applicable_device",
+      severity: "optional",
+      source: issueSource,
+      url: issueUrl,
+      desc: "\u4E2D\u6587\u9875\u9762\u672A\u68C0\u6D4B\u5230\u767E\u5EA6 applicable-device \u79FB\u52A8\u9002\u914D\u58F0\u660E",
+      fix,
+      impact: "\u4EC5\u5728 <head> \u65B0\u589E\u4E00\u6761 meta \u6807\u7B7E\uFF0C\u4E0D\u5F71\u54CD\u73B0\u6709\u529F\u80FD\u4E0E\u5E03\u5C40",
+      autoFixScope: "head_meta_only"
+    });
   }
   if (warnings.length > 0) {
     return {
@@ -12322,11 +13280,14 @@ function evaluateTdkAndKeywords(html, existingSignals) {
       recommendation: suggestions.join("\uFF1B"),
       details: {
         titleLength: title.length,
+        titleDisplayBytes: titleBytes,
+        isPlaceholderTitle: Boolean(title && isPlaceholderTitle(title)),
         keywordsCount: keywordsList.length,
         keywordsChars: keywordsRaw.length,
         hasH1: Boolean(h1),
         hasApplicableDevice: Boolean(applicableDevice)
-      }
+      },
+      actionableIssues
     };
   }
   if (missingApplicableDevice) {
@@ -12335,14 +13296,17 @@ function evaluateTdkAndKeywords(html, existingSignals) {
       title: "\u8DE8\u5F15\u64CE TDK / H1 / meta keywords \u5408\u89C4\u4F53\u68C0",
       status: "info",
       severity: "optional",
-      summary: `\u6807\u9898\uFF08${title.length} \u5B57\u7B26\uFF09\u3001H1 \u4E0E meta keywords\uFF08${keywordsList.length} \u8BCD\uFF09\u5747\u7B26\u5408\u8DE8\u5F15\u64CE\u89C4\u8303\uFF1B\u672A\u68C0\u6D4B\u5230\u767E\u5EA6 applicable-device \u58F0\u660E`,
+      summary: `\u6807\u9898\uFF08${titleBytes} \u663E\u793A\u5B57\u8282 / ${title.length} \u5B57\u7B26\uFF09\u3001H1 \u4E0E meta keywords\uFF08${keywordsList.length} \u8BCD\uFF09\u5747\u7B26\u5408\u8DE8\u5F15\u64CE\u89C4\u8303\uFF1B\u672A\u68C0\u6D4B\u5230\u767E\u5EA6 applicable-device \u58F0\u660E`,
       recommendation: suggestions.join("\uFF1B"),
       details: {
         titleLength: title.length,
+        titleDisplayBytes: titleBytes,
+        isPlaceholderTitle: false,
         keywordsCount: keywordsList.length,
         hasH1: Boolean(h1),
         hasApplicableDevice: false
-      }
+      },
+      actionableIssues
     };
   }
   return {
@@ -12350,14 +13314,285 @@ function evaluateTdkAndKeywords(html, existingSignals) {
     title: "\u8DE8\u5F15\u64CE TDK / H1 / meta keywords \u5408\u89C4\u4F53\u68C0",
     status: "pass",
     severity: "p1",
-    summary: `\u6807\u9898\uFF08${title.length} \u5B57\u7B26\uFF09\u3001H1 \u5BF9\u9F50\u3001meta keywords\uFF08${keywordsList.length} \u8BCD\uFF09\u53CA\u79FB\u52A8\u9002\u914D\u58F0\u660E\u5747\u7B26\u5408 Google/Bing/\u767E\u5EA6\u89C4\u8303`,
+    summary: `\u6807\u9898\uFF08${titleBytes} \u663E\u793A\u5B57\u8282 / ${title.length} \u5B57\u7B26\uFF09\u3001H1 \u5BF9\u9F50\u3001meta keywords\uFF08${keywordsList.length} \u8BCD\uFF09\u53CA\u79FB\u52A8\u9002\u914D\u58F0\u660E\u5747\u7B26\u5408 Google/Bing/\u767E\u5EA6\u89C4\u8303`,
     details: {
       titleLength: title.length,
+      titleDisplayBytes: titleBytes,
+      isPlaceholderTitle: false,
       keywordsCount: keywordsList.length,
       hasH1: Boolean(h1),
       hasApplicableDevice: Boolean(applicableDevice)
-    }
+    },
+    actionableIssues
   };
+}
+var VALID_DATE_UPDATE_RE = /^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
+function parseHtmlAttr(tag, attrName) {
+  const re = new RegExp(`\\b${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i");
+  const match = tag.match(re);
+  return match ? (match[1] ?? match[2] ?? match[3] ?? "").trim() : null;
+}
+function parsePercentOrPx(raw) {
+  if (!raw) return { percent: null, px: null };
+  const pct = raw.match(/(\d+(?:\.\d+)?)\s*(?:%|vw|vh)/i);
+  if (pct?.[1]) return { percent: Number(pct[1]), px: null };
+  const px = raw.match(/(\d+(?:\.\d+)?)\s*(?:px)?$/i);
+  if (px?.[1]) return { percent: null, px: Number(px[1]) };
+  return { percent: null, px: null };
+}
+function inspectIframeUsage(html) {
+  const slice = html.slice(0, MAX_SCAN_HTML_BYTES);
+  const iframeRe = /<iframe\b[^>]*>/gi;
+  let total = 0;
+  let largeCount = 0;
+  let smallCount = 0;
+  const largeDetails = [];
+  let match;
+  while ((match = iframeRe.exec(slice)) !== null) {
+    total += 1;
+    const tag = match[0];
+    const widthAttr = parsePercentOrPx(parseHtmlAttr(tag, "width"));
+    const heightAttr = parsePercentOrPx(parseHtmlAttr(tag, "height"));
+    const style = parseHtmlAttr(tag, "style") ?? "";
+    const styleWidth = parsePercentOrPx(style.match(/(?:^|;)\s*width\s*:\s*([^;]+)/i)?.[1] ?? null);
+    const styleHeight = parsePercentOrPx(style.match(/(?:^|;)\s*height\s*:\s*([^;]+)/i)?.[1] ?? null);
+    const src = parseHtmlAttr(tag, "src") ?? "(inline)";
+    const wPct = styleWidth.percent ?? widthAttr.percent;
+    const hPct = styleHeight.percent ?? heightAttr.percent;
+    const wPx = styleWidth.px ?? widthAttr.px;
+    const hPx = styleHeight.px ?? heightAttr.px;
+    const isLargeByPct = wPct !== null && wPct > 60 || hPct !== null && hPct > 60;
+    const isLargeByStyle100 = /\b100(?:%|vw|vh)\b/i.test(style);
+    const isLargeByPx = wPx !== null && wPx >= 600 && (hPx === null || hPx >= 400) || hPx !== null && hPx >= 600 && (wPx === null || wPx >= 400);
+    if (isLargeByPct || isLargeByStyle100 || isLargeByPx) {
+      largeCount += 1;
+      largeDetails.push(src.slice(0, 80));
+    } else {
+      smallCount += 1;
+    }
+  }
+  return { total, largeCount, smallCount, largeDetails };
+}
+function hasCharsetInFirst1024Bytes(html) {
+  const headBytes = Buffer.from(html, "utf8").subarray(0, 1024).toString("utf8");
+  return /<meta\b[^>]*\bcharset\s*=/i.test(headBytes) || /<meta\b[^>]*http-equiv\s*=\s*["']?content-type["']?[^>]*charset\s*=/i.test(headBytes);
+}
+function evaluateBaiduHtmlHygiene(input) {
+  const signals = input.existingSignals ?? inspectHtmlDocument(input.html.slice(0, MAX_SCAN_HTML_BYTES));
+  const issueSource = input.source ?? "homepage";
+  const pageUrl = input.pageUrl?.trim() || getHtmlCanonicalUrl(signals) || "";
+  const isChinesePage = /[\u4e00-\u9fa5]{10,}/.test(signals.bodyText || signals.title || "");
+  const bodyTextLength = signals.bodyText.trim().length;
+  const p0Messages = [];
+  const p1Messages = [];
+  const optionalMessages = [];
+  const recommendations = [];
+  const actionableIssues = [];
+  const iframe = inspectIframeUsage(input.html);
+  if (iframe.largeCount > 0 && bodyTextLength < 240) {
+    const desc = `\u68C0\u6D4B\u5230 ${iframe.largeCount} \u4E2A\u5360\u636E\u4E3B\u89C6\u53E3\u7684\u5927\u5C3A\u5BF8 <iframe> \u4E14\u9875\u9762\u76F4\u51FA\u6B63\u6587\u4EC5 ${bodyTextLength} \u5B57\uFF0C\u767E\u5EA6\u4E0E AI \u5F15\u64CE\u65E0\u6CD5\u7D22\u5F15 iframe \u5185\u6B63\u6587\uFF0C\u4F1A\u5BFC\u81F4\u6458\u8981\u4E3A\u7A7A\uFF08<noscript> \u4E0D\u8BA1\u5165\u6709\u6548\u6B63\u6587\uFF09`;
+    const fix = "\u5C06\u6838\u5FC3\u6B63\u6587\u6539\u4E3A\u540C\u9875\u76F4\u51FA HTML DOM\uFF0C\u6216\u81F3\u5C11\u5728 iframe \u5916\u90E8\u8865\u5145\u5B8C\u6574\u7B49\u4EF7\u6587\u672C\u5185\u5BB9";
+    p0Messages.push(desc);
+    recommendations.push(fix);
+    actionableIssues.push({
+      rule: "iframe_main_content",
+      severity: "p0",
+      source: issueSource,
+      url: pageUrl,
+      desc,
+      fix,
+      impact: "\u6D89\u53CA\u9875\u9762 DOM \u7ED3\u6784\u6539\u9020\uFF0C\u4FEE\u6539\u540E\u9700\u56DE\u5F52\u9875\u9762\u4E3B\u529F\u80FD\u4E0E\u6837\u5F0F",
+      autoFixScope: "dom_structure"
+    });
+  } else if (iframe.largeCount > 0 || iframe.smallCount > 0) {
+    const desc = iframe.largeCount > 0 ? `\u68C0\u6D4B\u5230 ${iframe.largeCount} \u4E2A\u8F83\u5927 <iframe>\uFF08\u5F53\u524D\u4E3B\u6587\u6863\u5DF2\u6709 ${bodyTextLength} \u5B57\u76F4\u51FA\u6B63\u6587\uFF0C\u6CE8\u610F iframe \u5185\u6587\u5B57\u4E0D\u4F1A\u88AB\u641C\u7D22\u5F15\u64CE\u7D22\u5F15\uFF09` : `\u68C0\u6D4B\u5230 ${iframe.smallCount} \u4E2A\u5C0F\u5C3A\u5BF8\u88C5\u9970\u6027 <iframe>\uFF08\u653E\u884C\uFF0C\u82E5\u627F\u8F7D\u5173\u952E\u6587\u6848\u5EFA\u8BAE\u6539\u4E3A\u539F\u751F DOM\uFF09`;
+    const fix = "\u786E\u4FDD\u6240\u6709\u6838\u5FC3\u5356\u70B9\u3001\u53C2\u6570\u4E0E\u95EE\u7B54\u5747\u76F4\u63A5\u5199\u5728\u4E3B\u6587\u6863 HTML \u4E2D\uFF0C\u4E0D\u4F9D\u8D56 iframe \u5C55\u793A";
+    optionalMessages.push(desc);
+    actionableIssues.push({
+      rule: "iframe_notice",
+      severity: "optional",
+      source: issueSource,
+      url: pageUrl,
+      desc,
+      fix,
+      impact: "\u4EC5\u4F5C\u5185\u5BB9\u53EF\u89C1\u6027\u63D0\u793A\uFF0C\u65E0\u987B\u6539\u52A8\u88C5\u9970\u6302\u4EF6",
+      autoFixScope: "manual"
+    });
+  }
+  const urlHygieneProblems = [];
+  if (pageUrl) {
+    const pageReasons = inspectUrlHygiene(pageUrl);
+    if (pageReasons.length > 0) {
+      urlHygieneProblems.push(`\u5F53\u524D\u9875\u5730\u5740\uFF08${pageUrl}\uFF09\uFF1A${pageReasons.join("\u3001")}`);
+    }
+  }
+  const canonicalUrl = getHtmlCanonicalUrl(signals);
+  if (canonicalUrl && canonicalUrl !== pageUrl) {
+    const canonicalReasons = inspectUrlHygiene(canonicalUrl);
+    if (canonicalReasons.length > 0) {
+      urlHygieneProblems.push(`canonical\uFF08${canonicalUrl}\uFF09\uFF1A${canonicalReasons.join("\u3001")}`);
+    }
+  }
+  const linksReport = extractLinksFromHtml({
+    html: input.html,
+    source: pageUrl || "html",
+    mode: issueSource === "local_file" ? "file" : "url",
+    baseUrl: pageUrl || null
+  });
+  if (linksReport.nonCanonical.length > 0) {
+    const sample = linksReport.nonCanonical.slice(0, 3).map((hit) => `${hit.url}\uFF08${hit.reasons.join("\u3001")}\uFF09`).join("\uFF1B");
+    urlHygieneProblems.push(`\u9875\u9762\u5B58\u5728 ${linksReport.nonCanonical.length} \u6761\u4E0D\u89C4\u8303\u7AD9\u5185\u94FE\u63A5\uFF0C\u4F8B\u5982\uFF1A${sample}`);
+  }
+  if (urlHygieneProblems.length > 0) {
+    const desc = `URL \u89C4\u8303\u5B58\u5728\u98CE\u9669\uFF1A${urlHygieneProblems.join("\uFF1B")}`;
+    const fix = "\u7EDF\u4E00\u7AD9\u5185\u8DEF\u7531\u4E0E canonical \u8DEF\u5F84\u4E3A\u5168\u5C0F\u5199\uFF08\u65E7\u8DEF\u5F84\u914D\u7F6E 301\uFF09\uFF0C\u79FB\u9664\u7AD9\u5185\u94FE\u63A5\u4E2D\u7684 utm_/spm/from \u7B49\u8FFD\u8E2A\u53C2\u6570";
+    p1Messages.push(desc);
+    recommendations.push(fix);
+    actionableIssues.push({
+      rule: "url_hygiene",
+      severity: "p1",
+      source: issueSource,
+      url: pageUrl,
+      desc,
+      fix,
+      impact: "\u6E05\u7406\u5185\u94FE\u4E0E canonical \u4EC5\u5F71\u54CD\u94FE\u63A5\u89C4\u8303\u6027\uFF1B\u4FEE\u6539\u7EBF\u4E0A\u8DEF\u7531\u9700\u540C\u6B65\u914D 301 \u91CD\u5B9A\u5411",
+      autoFixScope: "server_config"
+    });
+  }
+  const dateUpdateRaw = (getHtmlMetaContent(signals, "dateupdate") ?? "").trim();
+  const dateUpdateValid = Boolean(dateUpdateRaw && VALID_DATE_UPDATE_RE.test(dateUpdateRaw));
+  if (isChinesePage && !dateUpdateRaw) {
+    const today = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+    const desc = '\u4E2D\u6587\u9875\u9762\u672A\u68C0\u6D4B\u5230\u767E\u5EA6\u65F6\u95F4\u4FE1\u53F7\u6807\u7B7E <meta name="dateUpdate">';
+    const fix = `\u53EF\u5728 <head> \u8865\u5145 <meta name="dateUpdate" content="${today}">\uFF08\u5E76\u4E0E JSON-LD dateModified / sitemap lastmod \u540C\u6B65\uFF09`;
+    optionalMessages.push(desc);
+    recommendations.push(fix);
+    actionableIssues.push({
+      rule: "meta_date_update",
+      severity: "optional",
+      source: issueSource,
+      url: pageUrl,
+      desc,
+      fix,
+      impact: "\u4EC5\u5728 <head> \u65B0\u589E\u4E00\u6761 meta \u6807\u7B7E\uFF0C\u4E0D\u5F71\u54CD\u9875\u9762\u529F\u80FD\u4E0E\u5C55\u73B0",
+      autoFixScope: "head_meta_only"
+    });
+  } else if (dateUpdateRaw && !dateUpdateValid) {
+    const desc = `<meta name="dateUpdate"> \u683C\u5F0F\u4E0D\u89C4\u8303\uFF08\u5F53\u524D\u4E3A \u201C${dateUpdateRaw}\u201D\uFF0C\u767E\u5EA6\u8981\u6C42 YYYY-MM-DD[ HH:MM:SS] \u6216 ISO8601\uFF09`;
+    const fix = '\u5C06 <meta name="dateUpdate"> \u7684 content \u6539\u4E3A\u6807\u51C6 YYYY-MM-DD \u6216 YYYY-MM-DD HH:MM:SS \u683C\u5F0F';
+    optionalMessages.push(desc);
+    recommendations.push(fix);
+    actionableIssues.push({
+      rule: "meta_date_update",
+      severity: "optional",
+      source: issueSource,
+      url: pageUrl,
+      desc,
+      fix,
+      impact: "\u4EC5\u4FEE\u6B63 <head> \u4E2D\u7684 dateUpdate meta \u6807\u7B7E\uFF0C\u4E0D\u5F71\u54CD\u529F\u80FD",
+      autoFixScope: "head_meta_only"
+    });
+  }
+  const charsetEarly = hasCharsetInFirst1024Bytes(input.html);
+  if (!charsetEarly) {
+    const desc = 'HTML \u524D 1024 \u5B57\u8282\u5185\u672A\u68C0\u6D4B\u5230 <meta charset="utf-8"> \u58F0\u660E\uFF0C\u90E8\u5206\u722C\u866B\u53EF\u80FD\u51FA\u73B0\u7F16\u7801\u8BEF\u5224';
+    const fix = '\u5C06 <meta charset="utf-8"> \u653E\u5230 <head> \u7684\u6700\u9876\u90E8\uFF08\u4F4D\u4E8E\u6CE8\u91CA\u3001\u5927\u6BB5\u5185\u8054\u811A\u672C/\u6837\u5F0F\u4E4B\u524D\uFF09';
+    optionalMessages.push(desc);
+    recommendations.push(fix);
+    actionableIssues.push({
+      rule: "meta_charset_early",
+      severity: "optional",
+      source: issueSource,
+      url: pageUrl,
+      desc,
+      fix,
+      impact: "\u4EC5\u8C03\u6574 <head> \u9876\u90E8\u6807\u7B7E\u987A\u5E8F\uFF0C\u4E0D\u5F71\u54CD\u73B0\u6709\u529F\u80FD\u4E0E\u6837\u5F0F",
+      autoFixScope: "head_meta_only"
+    });
+  }
+  const details = {
+    iframeTotal: iframe.total,
+    iframeLargeCount: iframe.largeCount,
+    bodyTextLength,
+    nonCanonicalLinkCount: linksReport.nonCanonical.length,
+    hasDateUpdate: Boolean(dateUpdateRaw),
+    dateUpdateValid,
+    charsetInFirst1024Bytes: charsetEarly
+  };
+  if (p0Messages.length > 0) {
+    return {
+      key: "baidu_html_hygiene",
+      title: "\u767E\u5EA6 Spider HTML \u89C4\u8303\uFF08\u5927 iframe / URL \u89C4\u8303 / dateUpdate / \u7F16\u7801\u4F4D\u7F6E\uFF09",
+      status: "warn",
+      severity: "p0",
+      summary: [...p0Messages, ...p1Messages].join("\uFF1B"),
+      recommendation: recommendations.join("\uFF1B"),
+      details,
+      actionableIssues
+    };
+  }
+  if (p1Messages.length > 0) {
+    return {
+      key: "baidu_html_hygiene",
+      title: "\u767E\u5EA6 Spider HTML \u89C4\u8303\uFF08\u5927 iframe / URL \u89C4\u8303 / dateUpdate / \u7F16\u7801\u4F4D\u7F6E\uFF09",
+      status: "warn",
+      severity: "p1",
+      summary: p1Messages.join("\uFF1B"),
+      recommendation: recommendations.join("\uFF1B"),
+      details,
+      actionableIssues
+    };
+  }
+  if (optionalMessages.length > 0) {
+    return {
+      key: "baidu_html_hygiene",
+      title: "\u767E\u5EA6 Spider HTML \u89C4\u8303\uFF08\u5927 iframe / URL \u89C4\u8303 / dateUpdate / \u7F16\u7801\u4F4D\u7F6E\uFF09",
+      status: "info",
+      severity: "optional",
+      summary: `\u672A\u68C0\u51FA\u5927 iframe \u963B\u65AD\u6216 URL \u89C4\u8303\u95EE\u9898\uFF1B\u9009\u914D\u63D0\u793A\uFF1A${optionalMessages.join("\uFF1B")}`,
+      recommendation: recommendations.length > 0 ? recommendations.join("\uFF1B") : void 0,
+      details,
+      actionableIssues
+    };
+  }
+  return {
+    key: "baidu_html_hygiene",
+    title: "\u767E\u5EA6 Spider HTML \u89C4\u8303\uFF08\u5927 iframe / URL \u89C4\u8303 / dateUpdate / \u7F16\u7801\u4F4D\u7F6E\uFF09",
+    status: "pass",
+    severity: "p1",
+    summary: "\u65E0\u5927 iframe \u6B63\u6587\u5D4C\u5957\u3001URL \u8DEF\u5F84\u89C4\u8303\u3001charset \u4F4D\u4E8E\u524D 1024 \u5B57\u8282\u4E14\u65F6\u95F4\u4FE1\u53F7\u5B8C\u5907",
+    details,
+    actionableIssues
+  };
+}
+function evaluateDuplicatePageTitles(entries) {
+  const byTitle = /* @__PURE__ */ new Map();
+  for (const entry of entries) {
+    const raw = (entry.title ?? "").trim();
+    if (!raw) continue;
+    const norm = raw.replace(/\s+/g, " ").toLowerCase();
+    const existing = byTitle.get(norm);
+    if (existing) {
+      if (!existing.urls.includes(entry.url)) existing.urls.push(entry.url);
+    } else {
+      byTitle.set(norm, { display: raw, urls: [entry.url] });
+    }
+  }
+  const issues = [];
+  for (const group of byTitle.values()) {
+    if (group.urls.length < 2) continue;
+    issues.push({
+      rule: "duplicate_page_title",
+      severity: "p1",
+      source: "subpage",
+      url: group.urls[1],
+      desc: `\u68C0\u6D4B\u5230 ${group.urls.length} \u4E2A\u9875\u9762\u4F7F\u7528\u4E86\u5B8C\u5168\u76F8\u540C\u7684 <title>\uFF08\u201C${group.display.slice(0, 40)}\u201D\uFF09\uFF1A${group.urls.join("\u3001")}`,
+      fix: "\u4E3A\u6BCF\u4E2A\u72EC\u7ACB\u9875\u9762\u7F16\u5199\u552F\u4E00 <title>\uFF0C\u7A81\u51FA\u8BE5\u9875\u9762\u72EC\u7ACB\u4E3B\u9898\u4E0E\u76EE\u6807\u68C0\u7D22\u8BCD\uFF0C\u907F\u514D\u591A\u9875\u4E92\u76F8\u7ADE\u4E89\u6536\u5F55",
+      impact: "\u4EC5\u66F4\u65B0\u5BF9\u5E94\u5B50\u9875 <head> \u4E2D\u7684 <title>\uFF0C\u4E0D\u5F71\u54CD\u9875\u9762\u529F\u80FD",
+      autoFixScope: "head_meta_only"
+    });
+  }
+  return issues;
 }
 function evaluateWebmasterCoverage(html) {
   const signals = inspectHtmlDocument(html);
@@ -12458,14 +13693,28 @@ function evaluateAiManifestSync(input) {
     suggestions.push("\u5728\u6784\u5EFA\u6216\u53D1\u7248\u811A\u672C\u4E2D\u4FDD\u6301 sitemap.xml <lastmod> \u4E0E\u9875\u9762 dateModified \u4E00\u81F4\uFF0C\u63D0\u5347\u641C\u7D22\u5F15\u64CE\u4FE1\u4EFB\u5EA6");
   }
   if (warnings.length > 0) {
+    const summary = warnings.join("\uFF1B");
+    const recommendation = suggestions.join("\uFF1B");
     return {
       key: "ai_manifest_sync",
       title: "AI \u53D1\u73B0\u6E05\u5355\u4E0E Sitemap \u53E3\u5F84\u540C\u6B65\u68C0\u67E5",
       status: "warn",
       severity: "p1",
-      summary: warnings.join("\uFF1B"),
-      recommendation: suggestions.join("\uFF1B"),
-      details: { hasLlmsTxt: Boolean(input.llmsTxt), jsonLdDate, sitemapDate }
+      summary,
+      recommendation,
+      details: { hasLlmsTxt: Boolean(input.llmsTxt), jsonLdDate, sitemapDate },
+      actionableIssues: [
+        {
+          rule: "ai_manifest_sync",
+          severity: "p1",
+          source: "homepage",
+          url: input.homepageUrl,
+          desc: summary,
+          fix: recommendation,
+          impact: "\u4EC5\u66F4\u65B0 llms.txt / sitemap.xml \u7B49\u9759\u6001\u6E05\u5355\u6587\u4EF6\uFF0C\u4E0D\u5F71\u54CD\u4E1A\u52A1\u4EE3\u7801",
+          autoFixScope: "manifest_sync"
+        }
+      ]
     };
   }
   if (!input.llmsTxt && !sitemapDate) {
@@ -12486,213 +13735,6 @@ function evaluateAiManifestSync(input) {
     summary: "\u9996\u9875\u6807\u9898/\u66F4\u65B0\u65E5\u671F\u4E0E llms.txt\u3001sitemap.xml \u4FDD\u6301\u540C\u6B65\uFF0C\u65E0\u660E\u663E\u53E3\u5F84\u6F02\u79FB",
     details: { hasLlmsTxt: Boolean(input.llmsTxt), jsonLdDate, sitemapDate }
   };
-}
-
-// src/safe-http.ts
-import { lookup } from "node:dns/promises";
-import { isIP as isIP2 } from "node:net";
-var CLI_USER_AGENT = "KeyGEO-CLI/1.0 (+https://www.keygeo.cn)";
-var MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
-var MAX_REDIRECT_HOPS = 5;
-var SafeHttpError = class extends Error {
-  code;
-  constructor(code, message) {
-    super(message);
-    this.name = "SafeHttpError";
-    this.code = code;
-  }
-};
-var BLOCKED_METADATA_HOSTS = /* @__PURE__ */ new Set([
-  "metadata.google.internal",
-  "metadata.goog",
-  "metadata.azure.internal",
-  "instance-data"
-]);
-function isLoopbackIp(ip) {
-  const lower = ip.toLowerCase();
-  if (lower === "::1" || lower === "0:0:0:0:0:0:0:1") return true;
-  if (lower.startsWith("::ffff:")) {
-    return isLoopbackIp(lower.slice(7));
-  }
-  const v4 = lower.split(".").map(Number);
-  if (v4.length === 4 && v4.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) {
-    return v4[0] === 127;
-  }
-  return false;
-}
-function isBlockedIpAddress(ip, allowLocalhost) {
-  const lower = ip.toLowerCase().trim();
-  if (lower.startsWith("::ffff:")) {
-    return isBlockedIpAddress(lower.slice(7), allowLocalhost);
-  }
-  if (isLoopbackIp(lower)) {
-    return allowLocalhost ? null : "\u9ED8\u8BA4\u7981\u6B62\u8BBF\u95EE\u672C\u673A\u56DE\u73AF\u5730\u5740\uFF08\u5982\u9700\u6D4B\u8BD5\u672C\u5730\u5F00\u53D1\u670D\u8BF7\u663E\u5F0F\u4F20\u5165 --allow-localhost\uFF09";
-  }
-  const v4 = lower.split(".").map(Number);
-  if (v4.length === 4 && v4.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) {
-    const [a, b] = v4;
-    if (a === 0) return "\u7981\u6B62\u8BBF\u95EE 0.0.0.0/8 \u4FDD\u7559\u7F51\u6BB5";
-    if (a === 10) return "\u7981\u6B62\u8BBF\u95EE\u5185\u7F51\u79C1\u6709\u5730\u5740 10.0.0.0/8";
-    if (a === 100 && b >= 64 && b <= 127) return "\u7981\u6B62\u8BBF\u95EE\u8FD0\u8425\u5546\u4FDD\u7559\u7F51\u6BB5 100.64.0.0/10";
-    if (a === 169 && b === 254) return "\u7981\u6B62\u8BBF\u95EE\u4E91\u5143\u6570\u636E\u4E0E\u94FE\u8DEF\u672C\u5730\u5730\u5740 169.254.0.0/16";
-    if (a === 172 && b >= 16 && b <= 31) return "\u7981\u6B62\u8BBF\u95EE\u5185\u7F51\u79C1\u6709\u5730\u5740 172.16.0.0/12";
-    if (a === 192 && b === 168) return "\u7981\u6B62\u8BBF\u95EE\u5185\u7F51\u79C1\u6709\u5730\u5740 192.168.0.0/16";
-    if (a === 192 && b === 0 && v4[2] === 0) return "\u7981\u6B62\u8BBF\u95EE\u4FDD\u7559\u7F51\u6BB5 192.0.0.0/24";
-    if (a >= 224) return "\u7981\u6B62\u8BBF\u95EE\u7EC4\u64AD\u6216\u4FDD\u7559\u5730\u5740";
-    return null;
-  }
-  if (lower === "::" || lower === "0:0:0:0:0:0:0:0") return "\u7981\u6B62\u8BBF\u95EE\u672A\u6307\u5B9A IPv6 \u5730\u5740";
-  if (lower.startsWith("fe80:") || lower.startsWith("fe9") || lower.startsWith("fea") || lower.startsWith("feb")) {
-    return "\u7981\u6B62\u8BBF\u95EE IPv6 \u94FE\u8DEF\u672C\u5730\u5730\u5740 fe80::/10";
-  }
-  if (lower.startsWith("fc") || lower.startsWith("fd")) {
-    return "\u7981\u6B62\u8BBF\u95EE IPv6 \u79C1\u6709\u7F51\u6BB5\u4E0E\u4E91\u5143\u6570\u636E\u5730\u5740 fc00::/7";
-  }
-  if (lower.startsWith("ff")) return "\u7981\u6B62\u8BBF\u95EE IPv6 \u7EC4\u64AD\u5730\u5740";
-  return null;
-}
-async function validateSafeTargetUrl(rawUrl, options = {}) {
-  const allowLocalhost = Boolean(options.allowLocalhost);
-  const trimmed = rawUrl.trim();
-  if (!trimmed) {
-    throw new SafeHttpError("INVALID_URL", "URL \u4E0D\u80FD\u4E3A\u7A7A");
-  }
-  let parsed;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    throw new SafeHttpError("INVALID_URL", `URL \u683C\u5F0F\u65E0\u6548\uFF1A${trimmed}`);
-  }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new SafeHttpError("FORBIDDEN_PROTOCOL", `\u4EC5\u5141\u8BB8 http/https \u534F\u8BAE\uFF08\u5F53\u524D\u4E3A ${parsed.protocol}\uFF09`);
-  }
-  if (parsed.username || parsed.password) {
-    throw new SafeHttpError("FORBIDDEN_CREDENTIALS", "\u7981\u6B62\u5728 URL \u4E2D\u5D4C\u5165\u8D26\u53F7\u6216\u5BC6\u7801");
-  }
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
-  if (!host) {
-    throw new SafeHttpError("INVALID_URL", "\u7F3A\u5C11\u6709\u6548\u4E3B\u673A\u540D");
-  }
-  if (BLOCKED_METADATA_HOSTS.has(host)) {
-    throw new SafeHttpError("SSRF_BLOCKED", `\u7981\u6B62\u8BBF\u95EE\u4E91\u5143\u6570\u636E\u57DF\u540D\uFF1A${host}`);
-  }
-  if (host === "localhost" || host.endsWith(".localhost")) {
-    if (!allowLocalhost) {
-      throw new SafeHttpError(
-        "SSRF_LOCALHOST_BLOCKED",
-        "\u9ED8\u8BA4\u7981\u6B62\u8BBF\u95EE localhost\uFF08\u5982\u9700\u68C0\u67E5\u672C\u5730\u5F00\u53D1\u670D\u8BF7\u663E\u5F0F\u4F20\u5165 --allow-localhost\uFF09"
-      );
-    }
-    return parsed;
-  }
-  if (host.endsWith(".internal") || host.endsWith(".local")) {
-    throw new SafeHttpError("SSRF_BLOCKED", `\u7981\u6B62\u8BBF\u95EE\u5185\u7F51\u57DF\u540D\uFF1A${host}`);
-  }
-  if (isIP2(host)) {
-    const blockedReason = isBlockedIpAddress(host, allowLocalhost);
-    if (blockedReason) {
-      throw new SafeHttpError("SSRF_BLOCKED", blockedReason);
-    }
-    return parsed;
-  }
-  let resolved;
-  try {
-    resolved = await lookup(host, { all: true });
-  } catch {
-    throw new SafeHttpError("DNS_FAILED", `\u57DF\u540D\u89E3\u6790\u5931\u8D25\uFF1A${host}`);
-  }
-  if (!resolved.length) {
-    throw new SafeHttpError("DNS_FAILED", `\u672A\u89E3\u6790\u5230\u6709\u6548 IP\uFF1A${host}`);
-  }
-  for (const entry of resolved) {
-    const blockedReason = isBlockedIpAddress(entry.address, allowLocalhost);
-    if (blockedReason) {
-      throw new SafeHttpError("SSRF_BLOCKED", `${host} \u89E3\u6790\u5230\u53D7\u9650\u5730\u5740 ${entry.address}\uFF08${blockedReason}\uFF09`);
-    }
-  }
-  return parsed;
-}
-async function readBoundedText(response, maxBytes) {
-  if (!response.body) {
-    return { text: "", truncated: false };
-  }
-  const reader = response.body.getReader();
-  const chunks = [];
-  let total = 0;
-  let truncated = false;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      if (total + value.byteLength > maxBytes) {
-        const remain = maxBytes - total;
-        if (remain > 0) chunks.push(value.subarray(0, remain));
-        truncated = true;
-        await reader.cancel().catch(() => {
-        });
-        break;
-      }
-      chunks.push(value);
-      total += value.byteLength;
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  return { text: Buffer.concat(chunks).toString("utf8"), truncated };
-}
-async function safeCliFetch(rawUrl, options = {}) {
-  const timeoutMs = options.timeoutMs ?? 12e3;
-  const maxBytes = options.maxBytes ?? MAX_RESPONSE_BYTES;
-  const method = options.method ?? "GET";
-  const allowLocalhost = Boolean(options.allowLocalhost);
-  const userAgent = options.userAgent ?? CLI_USER_AGENT;
-  let currentUrl = (await validateSafeTargetUrl(rawUrl, { allowLocalhost })).toString();
-  for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop += 1) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    const signal = options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal;
-    try {
-      const response = await fetch(currentUrl, {
-        method,
-        redirect: "manual",
-        signal,
-        headers: {
-          "User-Agent": userAgent,
-          Accept: "text/html,application/xhtml+xml,application/xml,application/json,text/plain;q=0.9,*/*;q=0.5",
-          "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"
-        }
-      });
-      if (response.status >= 300 && response.status < 400) {
-        const location = response.headers.get("location");
-        if (location && hop < MAX_REDIRECT_HOPS) {
-          const next = new URL(location, currentUrl).toString();
-          currentUrl = (await validateSafeTargetUrl(next, { allowLocalhost })).toString();
-          await response.body?.cancel().catch(() => {
-          });
-          continue;
-        }
-      }
-      const { text, truncated } = method === "HEAD" ? { text: "", truncated: false } : await readBoundedText(response, maxBytes);
-      return {
-        url: rawUrl,
-        finalUrl: currentUrl,
-        status: response.status,
-        headers: response.headers,
-        bodyText: text,
-        truncated
-      };
-    } catch (error) {
-      if (error instanceof SafeHttpError) throw error;
-      if (controller.signal.aborted) {
-        throw new SafeHttpError("TIMEOUT", `\u8BF7\u6C42\u8D85\u65F6\uFF08${timeoutMs}ms\uFF09\uFF1A${currentUrl}`);
-      }
-      throw new SafeHttpError("FETCH_FAILED", error instanceof Error ? error.message : String(error));
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-  throw new SafeHttpError("TOO_MANY_REDIRECTS", `\u91CD\u5B9A\u5411\u6B21\u6570\u8D85\u8FC7\u4E0A\u9650\uFF08${MAX_REDIRECT_HOPS} \u6B21\uFF09`);
 }
 
 // src/website-audit.ts
@@ -12717,6 +13759,90 @@ function classifyCheckSeverity(key) {
   if (P0_WEBSITE_CHECK_KEYS.has(key)) return "p0";
   if (OPTIONAL_WEBSITE_CHECK_KEYS.has(key)) return "optional";
   return "p1";
+}
+var HEAD_META_KEYS = /* @__PURE__ */ new Set([
+  "indexing",
+  "title",
+  "description",
+  "canonical",
+  "open_graph",
+  "twitter_card",
+  "viewport",
+  "lang",
+  "json_ld",
+  "organization_schema",
+  "faq_schema",
+  "published_date",
+  "modified_date",
+  "author",
+  "SUBPAGE_NOINDEX",
+  "SUBPAGE_NO_TITLE",
+  "SUBPAGE_PLACEHOLDER_TITLE",
+  "SUBPAGE_NO_DESC",
+  "SUBPAGE_NO_CANONICAL",
+  "SUBPAGE_NO_JSONLD"
+]);
+var SERVER_CONFIG_KEYS = /* @__PURE__ */ new Set([
+  "http_status",
+  "https",
+  "robots_read",
+  "ai_crawlers",
+  "sitemap",
+  "ssl_certificate",
+  "redirect_chain",
+  "SUBPAGE_HTTP_ERROR",
+  "SUBPAGE_WAF_CHALLENGE",
+  "SUBPAGE_UNREACHABLE"
+]);
+var MANIFEST_KEYS = /* @__PURE__ */ new Set(["llms", "ai_discovery", "sitemap"]);
+function inferFixAndImpact(key, title, result2) {
+  if (key === "indexing" || key === "SUBPAGE_NOINDEX") {
+    return {
+      fix: '\u79FB\u9664\u9875\u9762 <meta name="robots" content="noindex"> \u6216\u54CD\u5E94\u5934 X-Robots-Tag: noindex\uFF0C\u6539\u4E3A index,follow',
+      impact: "\u4EC5\u66F4\u65B0\u9875\u9762\u7D22\u5F15\u6307\u4EE4\uFF0C\u4E0D\u5F71\u54CD\u73B0\u6709\u754C\u9762\u4E0E\u529F\u80FD",
+      autoFixScope: "head_meta_only"
+    };
+  }
+  if (key === "body_text" || key === "js_dependency" || key === "SUBPAGE_CSR_SHELL") {
+    return {
+      fix: "\u542F\u7528 SSR/SSG \u9884\u6E32\u67D3\uFF0C\u786E\u4FDD\u9996\u6B21 HTML \u54CD\u5E94\u76F4\u63A5\u8F93\u51FA\u6838\u5FC3\u4EA7\u54C1\u6B63\u6587\u4E0E\u95EE\u7B54\u6587\u672C",
+      impact: "\u6D89\u53CA\u9875\u9762\u6E32\u67D3\u65B9\u5F0F\u6539\u9020\uFF0C\u9700\u56DE\u5F52\u524D\u7AEF\u4EA4\u4E92\u4E0E\u8DEF\u7531",
+      autoFixScope: "dom_structure"
+    };
+  }
+  if (key === "SUBPAGE_LARGE_IFRAME") {
+    return {
+      fix: "\u5C06\u6B63\u6587\u6539\u4E3A\u540C\u9875\u76F4\u51FA HTML DOM\uFF0C\u6216\u5728 iframe \u5916\u8865\u5145\u5B8C\u6574\u7B49\u4EF7\u6B63\u6587\uFF08<noscript> \u4E0D\u7B97\uFF09",
+      impact: "\u6D89\u53CA\u9875\u9762 DOM \u7ED3\u6784\u8C03\u6574\uFF0C\u9700\u56DE\u5F52\u9875\u9762\u4E3B\u529F\u80FD",
+      autoFixScope: "dom_structure"
+    };
+  }
+  if (HEAD_META_KEYS.has(key)) {
+    return {
+      fix: `\u6309\u201C${title}\u201D\u8981\u6C42\u8865\u9F50\u6216\u4FEE\u6B63\u9875\u9762 <head> \u5BF9\u5E94\u6807\u7B7E\uFF08\u73B0\u72B6\uFF1A${result2}\uFF09`,
+      impact: "\u4EC5\u66F4\u65B0 <head> \u5143\u6570\u636E\u6216\u7ED3\u6784\u5316\u6807\u8BB0\uFF0C\u4E0D\u5F71\u54CD\u73B0\u6709\u4E1A\u52A1\u529F\u80FD\u4E0E\u6837\u5F0F",
+      autoFixScope: "head_meta_only"
+    };
+  }
+  if (MANIFEST_KEYS.has(key)) {
+    return {
+      fix: `\u8865\u9F50\u6216\u66F4\u65B0\u7AD9\u70B9\u6839\u76EE\u5F55\u5BF9\u5E94\u53D1\u73B0\u6E05\u5355\u6587\u4EF6\uFF08\u73B0\u72B6\uFF1A${result2}\uFF09`,
+      impact: "\u4EC5\u66F4\u65B0\u7AD9\u70B9\u9759\u6001\u6E05\u5355\u6587\u4EF6\uFF0C\u4E0D\u5F71\u54CD\u4E1A\u52A1\u4EE3\u7801",
+      autoFixScope: "manifest_sync"
+    };
+  }
+  if (SERVER_CONFIG_KEYS.has(key)) {
+    return {
+      fix: `\u6392\u67E5\u670D\u52A1\u5668/\u7F51\u5173/WAF \u6216 DNS \u914D\u7F6E\u5E76\u4FEE\u590D\u201C${title}\u201D\uFF08\u73B0\u72B6\uFF1A${result2}\uFF09`,
+      impact: "\u6D89\u53CA\u670D\u52A1\u7AEF/\u7F51\u5173\u914D\u7F6E\uFF0C\u9700\u6309\u53D1\u5E03\u6D41\u7A0B\u9A8C\u8BC1\u540E\u751F\u6548",
+      autoFixScope: "server_config"
+    };
+  }
+  return {
+    fix: `\u6309\u201C${title}\u201D\u68C0\u67E5\u9879\u8865\u9F50\u9875\u9762\u7ED3\u6784\u6216\u6587\u6848\uFF08\u73B0\u72B6\uFF1A${result2}\uFF09`,
+    impact: "\u6D89\u53CA\u9875\u9762\u5185\u5BB9\u6216\u8BED\u4E49\u7ED3\u6784\u5FAE\u8C03\uFF0C\u4FEE\u6539\u540E\u5EFA\u8BAE\u590D\u8DD1\u4F53\u68C0\u6838\u9A8C",
+    autoFixScope: "dom_structure"
+  };
 }
 var PRIORITY_PATH_RULES = [
   { category: "\u4EF7\u683C\u4E0E\u65B9\u6848\u9875", pattern: /^\/(?:pricing|plans?|price|quote|jiage|baojia)(?:\/|$)/i, weight: 100 },
@@ -12825,8 +13951,20 @@ async function auditSingleSubpage(target, options) {
     if (csrShellRisk) {
       issues.push({ severity: "p0", code: "SUBPAGE_CSR_SHELL", message: `\u76F4\u51FA\u6B63\u6587\u4EC5 ${textLength} \u5B57\u4E14\u542B\u524D\u7AEF\u6E32\u67D3\u58F3\u7279\u5F81\uFF0C\u7591\u4F3C\u7EAF\u5BA2\u6237\u7AEF\u6E32\u67D3\u7A7A\u58F3` });
     }
+    const subIframe = inspectIframeUsage(html);
+    if (res.status >= 200 && res.status < 300 && !accessChallenge && subIframe.largeCount > 0 && textLength < 240) {
+      issues.push({
+        severity: "p0",
+        code: "SUBPAGE_LARGE_IFRAME",
+        message: `\u68C0\u6D4B\u5230 ${subIframe.largeCount} \u4E2A\u5360\u636E\u4E3B\u89C6\u53E3\u7684\u5927\u5C3A\u5BF8 <iframe> \u4E14\u76F4\u51FA\u6B63\u6587\u4EC5 ${textLength} \u5B57\uFF0C\u767E\u5EA6\u4E0E AI \u65E0\u6CD5\u7D22\u5F15 iframe \u5185\u6B63\u6587`
+      });
+    }
     if (res.status >= 200 && res.status < 300 && !accessChallenge && !csrShellRisk) {
-      if (!hasTitle) issues.push({ severity: "p1", code: "SUBPAGE_NO_TITLE", message: "\u7F3A\u5C11\u6709\u6548\u9875\u9762\u6807\u9898\uFF08<title>\uFF09" });
+      if (!hasTitle) {
+        issues.push({ severity: "p1", code: "SUBPAGE_NO_TITLE", message: "\u7F3A\u5C11\u6709\u6548\u9875\u9762\u6807\u9898\uFF08<title>\uFF09" });
+      } else if (signals.title && isPlaceholderTitle(signals.title)) {
+        issues.push({ severity: "p1", code: "SUBPAGE_PLACEHOLDER_TITLE", message: `\u5B50\u9875 <title> \u4E3A\u9ED8\u8BA4\u5360\u4F4D\u540D\uFF08\u201C${signals.title.trim()}\u201D\uFF09` });
+      }
       if (!hasDescription) issues.push({ severity: "p1", code: "SUBPAGE_NO_DESC", message: "\u7F3A\u5C11\u9875\u9762\u6458\u8981\uFF08meta description\uFF09" });
       if (!hasH1) issues.push({ severity: "p1", code: "SUBPAGE_NO_H1", message: "\u7F3A\u5C11\u4E3B\u6807\u9898\uFF08<h1>\uFF09" });
       if (!canonical) issues.push({ severity: "optional", code: "SUBPAGE_NO_CANONICAL", message: "\u672A\u58F0\u660E canonical \u89C4\u8303\u94FE\u63A5" });
@@ -12949,12 +14087,27 @@ async function runKeygeoWebsiteAudit(input) {
   const p0Issues = [];
   const p1Issues = [];
   const optionalNotes = [];
+  const actionableIssues = [];
   const effectiveFinalUrl = report.finalUrl ?? requestedUrl;
   const chinaSeoChecks = [];
   const tlsProbe = await probeTlsCertificate(effectiveFinalUrl, { allowLocalhost, timeoutMs });
   chinaSeoChecks.push(evaluateTlsBaiduCompatibility(tlsProbe));
   if (snapshot.homepage.page && snapshot.homepage.page.status >= 200 && snapshot.homepage.page.status < 300) {
-    chinaSeoChecks.push(evaluateTdkAndKeywords(snapshot.homepage.page.html));
+    const homeSignals = inspectHtmlDocument(snapshot.homepage.page.html.slice(0, MAX_SCAN_HTML_BYTES));
+    chinaSeoChecks.push(
+      evaluateTdkAndKeywords(snapshot.homepage.page.html, homeSignals, {
+        source: "homepage",
+        url: effectiveFinalUrl
+      })
+    );
+    chinaSeoChecks.push(
+      evaluateBaiduHtmlHygiene({
+        html: snapshot.homepage.page.html,
+        pageUrl: effectiveFinalUrl,
+        source: "homepage",
+        existingSignals: homeSignals
+      })
+    );
     chinaSeoChecks.push(
       evaluateAiManifestSync({
         homepageUrl: effectiveFinalUrl,
@@ -12964,37 +14117,131 @@ async function runKeygeoWebsiteAudit(input) {
       })
     );
     chinaSeoChecks.push(evaluateWebmasterCoverage(snapshot.homepage.page.html));
+    if (subpages.length > 0) {
+      const duplicateTitleIssues = evaluateDuplicatePageTitles([
+        { url: effectiveFinalUrl, title: homeSignals.title ?? null },
+        ...subpages.filter((sub) => sub.status !== null && sub.status >= 200 && sub.status < 300).map((sub) => ({ url: sub.finalUrl || sub.url, title: sub.title }))
+      ]);
+      for (const dup of duplicateTitleIssues) {
+        p1Issues.push({
+          key: dup.rule,
+          title: "\u591A\u9875\u91CD\u590D\u6807\u9898\u68C0\u67E5",
+          result: dup.desc,
+          source: "subpage",
+          url: dup.url
+        });
+        actionableIssues.push(dup);
+      }
+    }
   }
   for (const check of report.checks) {
     if (check.status !== "issue") continue;
     const severity = classifyCheckSeverity(check.key);
+    const meta = inferFixAndImpact(check.key, check.title, check.result);
     if (severity === "p0") {
       if (allowLocalhost && check.key === "https" && effectiveFinalUrl.startsWith("http://")) {
         optionalNotes.push({ key: check.key, title: check.title, result: `${check.result}\uFF08\u672C\u5730\u8C03\u8BD5\u5FFD\u7565\uFF09` });
       } else {
         p0Issues.push({ key: check.key, title: check.title, result: check.result, source: "homepage", url: effectiveFinalUrl });
+        actionableIssues.push({
+          rule: check.key,
+          severity: "p0",
+          source: "homepage",
+          url: effectiveFinalUrl,
+          desc: `${check.title}\uFF1A${check.result}`,
+          fix: meta.fix,
+          impact: meta.impact,
+          autoFixScope: meta.autoFixScope
+        });
       }
     } else if (severity === "p1") {
       p1Issues.push({ key: check.key, title: check.title, result: check.result, source: "homepage", url: effectiveFinalUrl });
+      actionableIssues.push({
+        rule: check.key,
+        severity: "p1",
+        source: "homepage",
+        url: effectiveFinalUrl,
+        desc: `${check.title}\uFF1A${check.result}`,
+        fix: meta.fix,
+        impact: meta.impact,
+        autoFixScope: meta.autoFixScope
+      });
     } else {
       optionalNotes.push({ key: check.key, title: check.title, result: check.result });
+      actionableIssues.push({
+        rule: check.key,
+        severity: "optional",
+        source: "homepage",
+        url: effectiveFinalUrl,
+        desc: `${check.title}\uFF1A${check.result}`,
+        fix: meta.fix,
+        impact: meta.impact,
+        autoFixScope: meta.autoFixScope
+      });
     }
   }
   for (const sub of subpages) {
     for (const issue of sub.issues) {
+      const subTitle = `${sub.category}\uFF08${new URL(sub.url).pathname}\uFF09`;
+      const meta = inferFixAndImpact(issue.code, subTitle, issue.message);
       if (issue.severity === "p0") {
-        p0Issues.push({ key: issue.code, title: `${sub.category}\uFF08${new URL(sub.url).pathname}\uFF09`, result: issue.message, source: "subpage", url: sub.url });
+        p0Issues.push({ key: issue.code, title: subTitle, result: issue.message, source: "subpage", url: sub.url });
       } else if (issue.severity === "p1") {
-        p1Issues.push({ key: issue.code, title: `${sub.category}\uFF08${new URL(sub.url).pathname}\uFF09`, result: issue.message, source: "subpage", url: sub.url });
+        p1Issues.push({ key: issue.code, title: subTitle, result: issue.message, source: "subpage", url: sub.url });
       } else {
-        optionalNotes.push({ key: issue.code, title: `${sub.category}\uFF08${new URL(sub.url).pathname}\uFF09`, result: issue.message });
+        optionalNotes.push({ key: issue.code, title: subTitle, result: issue.message });
       }
+      actionableIssues.push({
+        rule: issue.code.toLowerCase(),
+        severity: issue.severity,
+        source: "subpage",
+        url: sub.url,
+        desc: `${subTitle}\uFF1A${issue.message}`,
+        fix: meta.fix,
+        impact: meta.impact,
+        autoFixScope: meta.autoFixScope
+      });
     }
   }
   for (const item of chinaSeoChecks) {
+    if (item.actionableIssues && item.actionableIssues.length > 0) {
+      for (const act of item.actionableIssues) {
+        const normalizedAct = {
+          ...act,
+          url: act.url || effectiveFinalUrl
+        };
+        actionableIssues.push(normalizedAct);
+        if (normalizedAct.severity === "p0") {
+          p0Issues.push({
+            key: normalizedAct.rule,
+            title: item.title,
+            result: normalizedAct.desc,
+            source: normalizedAct.source,
+            url: normalizedAct.url
+          });
+        } else if (normalizedAct.severity === "p1") {
+          p1Issues.push({
+            key: normalizedAct.rule,
+            title: item.title,
+            result: `${normalizedAct.desc}\u3002\u5EFA\u8BAE\uFF1A${normalizedAct.fix}`,
+            source: normalizedAct.source,
+            url: normalizedAct.url
+          });
+        } else {
+          optionalNotes.push({
+            key: normalizedAct.rule,
+            title: item.title,
+            result: `${normalizedAct.desc}\uFF08${normalizedAct.fix}\uFF09`
+          });
+        }
+      }
+      continue;
+    }
     if (item.status === "warn") {
       const detailText = item.recommendation ? `${item.summary}\u3002\u5EFA\u8BAE\uFF1A${item.recommendation}` : item.summary;
-      if (item.severity === "p1") {
+      if (item.severity === "p0") {
+        p0Issues.push({ key: item.key, title: item.title, result: detailText, source: "homepage", url: effectiveFinalUrl });
+      } else if (item.severity === "p1") {
         p1Issues.push({ key: item.key, title: item.title, result: detailText, source: "homepage", url: effectiveFinalUrl });
       } else {
         optionalNotes.push({ key: item.key, title: item.title, result: detailText });
@@ -13008,6 +14255,7 @@ async function runKeygeoWebsiteAudit(input) {
     }
   }
   return {
+    mode: "url",
     requestedUrl,
     finalUrl: effectiveFinalUrl,
     checkedAt,
@@ -13017,16 +14265,261 @@ async function runKeygeoWebsiteAudit(input) {
     p0Issues,
     p1Issues,
     optionalNotes,
+    actionableIssues,
     report,
     chinaSeoChecks,
     subpages,
     hasP0: p0Issues.length > 0
   };
 }
+function runKeygeoLocalHtmlAudit(input) {
+  const startedAt = Date.now();
+  const resolvedPath = path3.resolve(input.filePath.trim());
+  if (!existsSync2(resolvedPath)) {
+    throw new KeygeoCliError({
+      code: "FILE_NOT_FOUND",
+      errClass: "user",
+      message: `\u627E\u4E0D\u5230\u5F85\u68C0\u67E5\u7684\u672C\u5730 HTML \u6587\u4EF6\uFF1A${resolvedPath}`,
+      hint: "\u8BF7\u786E\u8BA4\u6587\u4EF6\u8DEF\u5F84\u6B63\u786E\uFF08\u4F8B\u5982 ./dist/index.html\uFF09\uFF0C\u6216\u76F4\u63A5\u4F20\u5165\u7EBF\u4E0A URL \u6267\u884C\u5728\u7EBF\u4F53\u68C0\u3002"
+    });
+  }
+  const rawHtml = readFileSync4(resolvedPath, "utf8");
+  const truncated = Buffer.byteLength(rawHtml, "utf8") > MAX_SCAN_HTML_BYTES;
+  const html = rawHtml.slice(0, MAX_SCAN_HTML_BYTES);
+  const signals = inspectHtmlDocument(html);
+  const canonicalUrl = getHtmlCanonicalUrl(signals);
+  const effectiveUrl = input.baseUrl?.trim() || canonicalUrl || `file://${resolvedPath}`;
+  const checkedAt = (/* @__PURE__ */ new Date()).toISOString();
+  const p0Issues = [];
+  const p1Issues = [];
+  const optionalNotes = [];
+  const actionableIssues = [];
+  const pushIssue = (act, title2) => {
+    actionableIssues.push(act);
+    if (act.severity === "p0") {
+      p0Issues.push({ key: act.rule, title: title2, result: act.desc, source: "local_file", url: act.url });
+    } else if (act.severity === "p1") {
+      p1Issues.push({ key: act.rule, title: title2, result: `${act.desc}\u3002\u5EFA\u8BAE\uFF1A${act.fix}`, source: "local_file", url: act.url });
+    } else {
+      optionalNotes.push({ key: act.rule, title: title2, result: `${act.desc}\uFF08${act.fix}\uFF09` });
+    }
+  };
+  const metaRobots = getHtmlMetaContent(signals, "robots") ?? "";
+  if (/\b(?:noindex|none)\b/i.test(metaRobots)) {
+    pushIssue(
+      {
+        rule: "indexing",
+        severity: "p0",
+        source: "local_file",
+        url: effectiveUrl,
+        desc: `\u68C0\u6D4B\u5230 <meta name="robots" content="${metaRobots}">\uFF0C\u641C\u7D22\u5F15\u64CE\u4E0E AI \u7D22\u5F15\u5C06\u5FFD\u7565\u8BE5\u9875\u9762`,
+        fix: '\u5C06 <meta name="robots"> \u6539\u4E3A content="index,follow" \u6216\u79FB\u9664 noindex/none',
+        impact: "\u4EC5\u66F4\u65B0 <head> \u4E2D\u7684 robots meta \u6807\u7B7E\uFF0C\u4E0D\u5F71\u54CD\u9875\u9762\u529F\u80FD\u4E0E\u6837\u5F0F",
+        autoFixScope: "head_meta_only"
+      },
+      "\u9875\u9762\u7D22\u5F15\u6307\u4EE4"
+    );
+  }
+  const textLength = signals.bodyText.trim().length;
+  const hasSpaRoot = /id\s*=\s*["'](?:root|app|__next|__nuxt)["']/i.test(html);
+  const hasLargeIframe = inspectIframeUsage(html).largeCount > 0;
+  if (!hasLargeIframe && textLength < 180 && (hasSpaRoot || html.length > 1500)) {
+    pushIssue(
+      {
+        rule: "js_dependency",
+        severity: "p0",
+        source: "local_file",
+        url: effectiveUrl,
+        desc: `\u9759\u6001 HTML \u76F4\u51FA\u6B63\u6587\u4EC5 ${textLength} \u5B57\uFF0C\u7591\u4F3C\u7EAF\u5BA2\u6237\u7AEF JS \u6E32\u67D3\u7A7A\u58F3\uFF0C\u767E\u5EA6\u4E0E\u591A\u6570 AI \u722C\u866B\u65E0\u6CD5\u76F4\u63A5\u8BFB\u61C2\u9875\u9762`,
+        fix: "\u542F\u7528 SSR/SSG \u9884\u6E32\u67D3\u6216\u5728\u9996\u5C4F\u76F4\u51FA\u5B8C\u6574\u6838\u5FC3\u6B63\u6587\u4E0E <a href> \u5B50\u94FE",
+        impact: "\u6D89\u53CA\u9875\u9762\u6E32\u67D3\u67B6\u6784\u6216\u9996\u5C4F DOM \u8F93\u51FA\uFF0C\u4FEE\u6539\u540E\u9700\u56DE\u5F52\u524D\u7AEF\u529F\u80FD",
+        autoFixScope: "dom_structure"
+      },
+      "\u6B63\u6587\u9759\u6001\u76F4\u51FA\u4E0E JS \u4F9D\u8D56"
+    );
+  }
+  const title = (signals.title ?? "").trim();
+  const description = (getHtmlMetaContent(signals, "description") ?? "").trim();
+  const h1 = (signals.headings.find((h) => h.level === 1)?.text ?? "").trim();
+  const viewport = (getHtmlMetaContent(signals, "viewport") ?? "").trim();
+  if (!title) {
+    pushIssue(
+      {
+        rule: "title_missing",
+        severity: "p1",
+        source: "local_file",
+        url: effectiveUrl,
+        desc: "\u7F3A\u5C11 <title> \u6807\u7B7E\uFF0C\u5F71\u54CD\u767E\u5EA6\u4E0E AI \u641C\u7D22\u6536\u5F55\u548C\u6807\u9898\u5C55\u73B0",
+        fix: "\u5728 <head> \u4E2D\u8865\u5145 1 \u6761\u7B80\u6D01\u552F\u4E00\u7684 <title>\uFF08\u2264 32 \u6C49\u5B57 / 64 \u663E\u793A\u5B57\u8282\uFF09",
+        impact: "\u4EC5\u66F4\u65B0 <head> \u4E2D\u7684 <title>\uFF0C\u4E0D\u5F71\u54CD\u73B0\u6709\u529F\u80FD",
+        autoFixScope: "head_meta_only"
+      },
+      "\u9875\u9762\u6807\u9898\uFF08<title>\uFF09"
+    );
+  }
+  if (!description) {
+    pushIssue(
+      {
+        rule: "description_missing",
+        severity: "p1",
+        source: "local_file",
+        url: effectiveUrl,
+        desc: '\u7F3A\u5C11 <meta name="description"> \u6458\u8981\u6807\u7B7E\uFF0C\u641C\u7D22\u7ED3\u679C\u5C06\u968F\u673A\u622A\u53D6\u6B63\u6587\u7247\u6BB5',
+        fix: '\u5728 <head> \u8865\u5145 \u2264 200 \u5B57\u7684 <meta name="description">\uFF0C\u6E05\u6670\u6982\u62EC\u4EA7\u54C1/\u670D\u52A1\u4E3B\u65E8\u4E14\u907F\u514D\u4E0E <title> \u5B8C\u5168\u91CD\u590D',
+        impact: "\u4EC5\u66F4\u65B0 <head> \u4E2D\u7684 description meta \u6807\u7B7E\uFF0C\u4E0D\u5F71\u54CD\u73B0\u6709\u529F\u80FD",
+        autoFixScope: "head_meta_only"
+      },
+      "\u9875\u9762\u6458\u8981\uFF08meta description\uFF09"
+    );
+  } else if (title && description.toLowerCase() === title.toLowerCase()) {
+    pushIssue(
+      {
+        rule: "description_duplicate_title",
+        severity: "p1",
+        source: "local_file",
+        url: effectiveUrl,
+        desc: '<meta name="description"> \u4E0E <title> \u5185\u5BB9\u5B8C\u5168\u91CD\u590D\uFF0C\u964D\u4F4E\u4E86\u6458\u8981\u4FE1\u606F\u589E\u91CF',
+        fix: '\u6539\u5199 <meta name="description">\uFF0C\u8865\u5145\u6838\u5FC3\u5356\u70B9\u3001\u9002\u7528\u4EBA\u7FA4\u6216\u89E3\u51B3\u65B9\u6848\u800C\u975E\u7167\u6284\u6807\u9898',
+        impact: "\u4EC5\u66F4\u65B0 <head> \u4E2D\u7684 description meta \u6807\u7B7E\uFF0C\u4E0D\u5F71\u54CD\u73B0\u6709\u529F\u80FD",
+        autoFixScope: "head_meta_only"
+      },
+      "\u9875\u9762\u6458\u8981\uFF08meta description\uFF09"
+    );
+  }
+  if (!h1) {
+    pushIssue(
+      {
+        rule: "h1_missing",
+        severity: "p1",
+        source: "local_file",
+        url: effectiveUrl,
+        desc: "\u9875\u9762\u7F3A\u5C11 <h1> \u4E3B\u6807\u9898\uFF0C\u641C\u7D22\u5F15\u64CE\u4E0E AI \u96BE\u4EE5\u5FEB\u901F\u951A\u5B9A\u6838\u5FC3\u4E3B\u9898",
+        fix: "\u5728\u9875\u9762\u4E3B\u4F53\u9876\u90E8\u589E\u52A0 1 \u4E2A\u6E05\u6670\u8868\u8FBE\u4E3B\u9898\u4E14\u5305\u542B\u6838\u5FC3\u8BCD\u7684 <h1>",
+        impact: "\u5FAE\u8C03\u9996\u5C4F\u4E3B\u6807\u9898\u8BED\u4E49\u6807\u7B7E\uFF0C\u4E0D\u5F71\u54CD\u4E1A\u52A1\u903B\u8F91",
+        autoFixScope: "dom_structure"
+      },
+      "\u4E3B\u6807\u9898\uFF08<h1>\uFF09"
+    );
+  }
+  if (!viewport) {
+    pushIssue(
+      {
+        rule: "viewport_missing",
+        severity: "p1",
+        source: "local_file",
+        url: effectiveUrl,
+        desc: '\u7F3A\u5C11\u79FB\u52A8\u7AEF <meta name="viewport"> \u58F0\u660E\uFF0C\u53EF\u80FD\u88AB\u5224\u4E3A\u79FB\u52A8\u7AEF\u9002\u914D\u4E0D\u826F',
+        fix: '\u5728 <head> \u8865\u5145 <meta name="viewport" content="width=device-width, initial-scale=1">',
+        impact: "\u4EC5\u5728 <head> \u65B0\u589E viewport meta \u6807\u7B7E\uFF0C\u8BF7\u987A\u5E26\u6838\u5BF9\u79FB\u52A8\u7AEF\u663E\u793A",
+        autoFixScope: "head_meta_only"
+      },
+      "\u79FB\u52A8\u9002\u914D\u58F0\u660E\uFF08viewport\uFF09"
+    );
+  }
+  if (!canonicalUrl) {
+    pushIssue(
+      {
+        rule: "canonical_missing",
+        severity: "p1",
+        source: "local_file",
+        url: effectiveUrl,
+        desc: '\u672A\u58F0\u660E <link rel="canonical"> \u89C4\u8303\u7F51\u5740\uFF0C\u591A\u53C2\u6570\u6216\u955C\u50CF\u5165\u53E3\u6613\u5206\u6563\u6536\u5F55\u6743\u91CD',
+        fix: '\u5728 <head> \u8865\u5145 <link rel="canonical" href="https://\u4F60\u7684\u89C4\u8303\u57DF\u540D/\u8DEF\u5F84">\uFF08\u5168\u5C0F\u5199\u3001\u65E0\u8FFD\u8E2A\u53C2\u6570\uFF09',
+        impact: "\u4EC5\u5728 <head> \u65B0\u589E canonical \u6807\u7B7E\uFF0C\u4E0D\u5F71\u54CD\u529F\u80FD",
+        autoFixScope: "head_meta_only"
+      },
+      "\u89C4\u8303\u94FE\u63A5\uFF08canonical\uFF09"
+    );
+  }
+  if (signals.jsonLdScripts.length === 0) {
+    pushIssue(
+      {
+        rule: "json_ld_missing",
+        severity: "optional",
+        source: "local_file",
+        url: effectiveUrl,
+        desc: "\u672A\u68C0\u6D4B\u5230 JSON-LD \u7ED3\u6784\u5316\u6570\u636E\uFF08Organization / WebApplication / WebPage / FAQPage\uFF09",
+        fix: "\u5728 </head> \u524D\u8865\u5145\u5408\u6CD5 JSON-LD\uFF0C\u81F3\u5C11\u58F0\u660E @type\u3001name\u3001url \u4E0E description",
+        impact: "\u4EC5\u5728 <head> \u65B0\u589E application/ld+json \u811A\u672C\uFF0C\u4E0D\u5F71\u54CD\u9875\u9762\u4EA4\u4E92\u4E0E\u6837\u5F0F",
+        autoFixScope: "head_meta_only"
+      },
+      "\u7ED3\u6784\u5316\u6570\u636E\uFF08JSON-LD\uFF09"
+    );
+  }
+  if (truncated) {
+    optionalNotes.push({
+      key: "local_html_truncated",
+      title: "\u672C\u5730 HTML \u4F53\u79EF\u63D0\u793A",
+      result: `\u539F\u6587\u4EF6\u8D85\u8FC7 ${MAX_SCAN_HTML_BYTES} \u5B57\u8282\uFF0C\u5DF2\u6309\u524D 512KB \u6267\u884C\u9759\u6001\u89C4\u5219\u68C0\u67E5`
+    });
+  }
+  const chinaSeoChecks = [
+    {
+      key: "tls_baidu_rsa",
+      title: "\u767E\u5EA6 HTTPS \u8BC1\u4E66\u517C\u5BB9\u6027\uFF08RSA vs ECDSA\uFF09",
+      status: "skipped",
+      severity: "optional",
+      summary: "\u79BB\u7EBF\u672C\u5730\u6587\u4EF6\u6A21\u5F0F\u8DF3\u8FC7\u516C\u7F51 TLS \u8BC1\u4E66\u7B97\u6CD5\u63A2\u6D4B\uFF08\u90E8\u7F72\u540E\u8BF7\u5BF9\u7EBF\u4E0A URL \u590D\u8DD1 keygeo check\uFF09"
+    },
+    evaluateTdkAndKeywords(html, signals, { source: "local_file", url: effectiveUrl }),
+    evaluateBaiduHtmlHygiene({
+      html,
+      pageUrl: input.baseUrl?.trim() || canonicalUrl || null,
+      source: "local_file",
+      existingSignals: signals
+    }),
+    evaluateWebmasterCoverage(html)
+  ];
+  for (const item of chinaSeoChecks) {
+    if (!item.actionableIssues?.length) continue;
+    for (const act of item.actionableIssues) {
+      pushIssue({ ...act, url: act.url || effectiveUrl }, item.title);
+    }
+  }
+  const issueCount = p0Issues.length + p1Issues.length;
+  const passCount = Math.max(0, 10 - issueCount);
+  const offlineReport = {
+    rulesVersion: WEBSITE_CHECK_RULES_VERSION,
+    requestedUrl: resolvedPath,
+    finalUrl: effectiveUrl,
+    checkedAt,
+    durationMs: Date.now() - startedAt,
+    scope: "\u672C\u5730 HTML \u79BB\u7EBF\u9759\u6001\u68C0\u67E5\uFF08\u96F6\u7F51\u7EDC\u8BF7\u6C42\uFF09",
+    total: WEBSITE_CHECK_TOTAL,
+    counts: {
+      pass: passCount,
+      issue: issueCount,
+      info: optionalNotes.length,
+      unknown: 0,
+      not_applicable: Math.max(0, WEBSITE_CHECK_TOTAL - passCount - issueCount - optionalNotes.length)
+    },
+    groups: [],
+    checks: []
+  };
+  return {
+    mode: "file",
+    requestedUrl: resolvedPath,
+    finalUrl: effectiveUrl,
+    checkedAt,
+    durationMs: Date.now() - startedAt,
+    totalChecks: WEBSITE_CHECK_TOTAL,
+    counts: offlineReport.counts,
+    p0Issues,
+    p1Issues,
+    optionalNotes,
+    actionableIssues,
+    report: offlineReport,
+    chinaSeoChecks,
+    subpages: [],
+    hasP0: p0Issues.length > 0
+  };
+}
 function formatWebsiteAuditText(audit2) {
+  const modeLabel = audit2.mode === "file" ? "\u672C\u5730 HTML \u79BB\u7EBF\u9759\u6001\u4F53\u68C0\u62A5\u544A" : `\u5B98\u7F51 ${audit2.totalChecks} \u9879 AI \u53EF\u8BFB\u6027\u4F53\u68C0\u62A5\u544A`;
   const lines = [
-    `KeyGEO \u5B98\u7F51 ${audit2.totalChecks} \u9879 AI \u53EF\u8BFB\u6027\u4F53\u68C0\u62A5\u544A`,
-    `\u76EE\u6807\u5730\u5740\uFF1A${audit2.finalUrl}\uFF08\u8017\u65F6 ${audit2.durationMs} ms\uFF09`,
+    `KeyGEO ${modeLabel}`,
+    `${audit2.mode === "file" ? "\u672C\u5730\u6587\u4EF6" : "\u76EE\u6807\u5730\u5740"}\uFF1A${audit2.mode === "file" ? audit2.requestedUrl : audit2.finalUrl}\uFF08\u8017\u65F6 ${audit2.durationMs} ms\uFF09`,
+    ...audit2.mode === "file" && audit2.finalUrl !== `file://${audit2.requestedUrl}` ? [`\u89C4\u8303\u57FA\u51C6\uFF1A${audit2.finalUrl}`] : [],
     `\u6C47\u603B\uFF1A\u901A\u8FC7 ${audit2.counts.pass} \xB7 \u9700\u5173\u6CE8 ${audit2.counts.issue} \xB7 \u4FE1\u606F ${audit2.counts.info} \xB7 \u672A\u68C0\u51FA/\u4E0D\u9002\u7528 ${audit2.counts.unknown + audit2.counts.not_applicable}`,
     `\u98CE\u9669\u5206\u7EA7\uFF1AP0 \u5FC5\u6539\u786C\u4F24 ${audit2.p0Issues.length} \u9879 \xB7 P1 \u91CD\u8981\u4F18\u5316 ${audit2.p1Issues.length} \u9879 \xB7 \u9009\u914D\u53C2\u8003 ${audit2.optionalNotes.length} \u9879`,
     ""
@@ -13079,272 +14572,36 @@ function formatWebsiteAuditText(audit2) {
   return lines.join("\n");
 }
 
-// src/search-push.ts
-import { readFileSync as readFileSync2 } from "node:fs";
-import path from "node:path";
-var DEFAULT_INDEXNOW_ENDPOINT = "https://api.indexnow.org/indexnow";
-var DEFAULT_BAIDU_PUSH_ENDPOINT = "http://data.zz.baidu.com/urls";
-function parseSitemapXmlUrls(xml) {
-  const urls = [];
-  const locRe = /<loc>\s*([^<\s]{1,500})\s*<\/loc>/gi;
-  let match;
-  while ((match = locRe.exec(xml)) !== null) {
-    if (match[1]) {
-      urls.push(match[1].trim().replace(/&amp;/g, "&"));
-    }
-  }
-  return urls;
-}
-function validateSameOriginUrls(rawUrls) {
-  if (!rawUrls.length) {
-    throw new SafeHttpError("EMPTY_URLS", "\u672A\u89E3\u6790\u5230\u4EFB\u4F55\u53EF\u63A8\u9001\u7684 URL\uFF0C\u8BF7\u68C0\u67E5 sitemap.xml \u6216 --urls \u53C2\u6570");
-  }
-  const seen = /* @__PURE__ */ new Set();
-  const validated = [];
-  let expectedOrigin = "";
-  let expectedHost = "";
-  for (const raw of rawUrls) {
-    const trimmed = raw.trim();
-    if (!trimmed) continue;
-    let parsed;
-    try {
-      parsed = new URL(trimmed);
-    } catch {
-      throw new SafeHttpError("INVALID_URL", `\u5B58\u5728\u65E0\u6548 URL\uFF1A${trimmed}`);
-    }
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-      throw new SafeHttpError("INVALID_URL", `\u4EC5\u652F\u6301 http/https URL\uFF1A${trimmed}`);
-    }
-    if (!expectedOrigin) {
-      expectedOrigin = parsed.origin;
-      expectedHost = parsed.host;
-    } else if (parsed.origin !== expectedOrigin) {
-      throw new SafeHttpError(
-        "MIXED_ORIGINS",
-        `\u5355\u6B21\u63A8\u9001\u8981\u6C42\u6240\u6709 URL \u5C5E\u4E8E\u540C\u4E00\u7AD9\u70B9\u57DF\u540D\uFF08\u671F\u671B ${expectedOrigin}\uFF0C\u53D1\u73B0 ${parsed.origin}\uFF09`
-      );
-    }
-    const clean = parsed.toString();
-    if (!seen.has(clean)) {
-      seen.add(clean);
-      validated.push(clean);
-    }
-  }
-  if (!validated.length) {
-    throw new SafeHttpError("EMPTY_URLS", "\u672A\u89E3\u6790\u5230\u4EFB\u4F55\u6709\u6548 URL");
-  }
-  return { urls: validated, origin: expectedOrigin, host: expectedHost };
-}
-function buildBaiduPushUrl(siteOrigin, token, baseEndpoint = DEFAULT_BAIDU_PUSH_ENDPOINT) {
-  const parsed = new URL(siteOrigin);
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new SafeHttpError("INVALID_SITE", `\u65E0\u6548\u767E\u5EA6\u63A8\u9001\u7AD9\u70B9\uFF1A${siteOrigin}`);
-  }
-  const cleanOrigin = `${parsed.protocol}//${parsed.host}`;
-  return `${baseEndpoint}?site=${cleanOrigin}&token=${encodeURIComponent(token.trim())}`;
-}
-function redactBaiduPushUrl(siteOrigin, baseEndpoint = DEFAULT_BAIDU_PUSH_ENDPOINT) {
-  const parsed = new URL(siteOrigin);
-  const cleanOrigin = `${parsed.protocol}//${parsed.host}`;
-  return `${baseEndpoint}?site=${cleanOrigin}&token=***`;
-}
-async function fetchWithTimeout(url, init, timeoutMs) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await fetch(url, { ...init, signal: controller.signal });
-  } finally {
-    clearTimeout(timer);
-  }
-}
-async function runSearchEnginePush(input) {
-  const submit = input.submit === true;
-  const timeoutMs = input.timeoutMs ?? 15e3;
-  const allowLocalhost = Boolean(input.allowLocalhost);
-  let collectedUrls = [];
-  let source = "";
-  if (input.sitemap && input.sitemap.trim()) {
-    const target = input.sitemap.trim();
-    if (/^https?:\/\//i.test(target)) {
-      const res = await safeCliFetch(target, { allowLocalhost, timeoutMs });
-      if (res.status !== 200) {
-        throw new SafeHttpError("SITEMAP_HTTP_ERROR", `\u8BFB\u53D6\u8FDC\u7AEF sitemap \u5931\u8D25\uFF1AHTTP ${res.status} (${target})`);
-      }
-      collectedUrls.push(...parseSitemapXmlUrls(res.bodyText));
-      source = res.finalUrl;
-    } else {
-      const resolved = path.resolve(target);
-      const xml = readFileSync2(resolved, "utf8");
-      collectedUrls.push(...parseSitemapXmlUrls(xml));
-      source = resolved;
-    }
-  }
-  if (input.urls?.length) {
-    collectedUrls.push(...input.urls);
-    if (!source) source = "inline-urls";
-  }
-  const { urls, origin, host } = validateSameOriginUrls(collectedUrls);
-  const wantIndexNow = Boolean(input.indexnow || input.indexnowKey);
-  const wantBaidu = Boolean(input.baidu || input.baiduToken);
-  const effectiveIndexNow = wantIndexNow || !wantBaidu;
-  const effectiveBaidu = wantBaidu;
-  const resolvedIndexNowKey = (input.indexnowKey ?? process.env.INDEXNOW_KEY ?? "").trim();
-  const resolvedBaiduToken = (input.baiduToken ?? process.env.BAIDU_PUSH_TOKEN ?? "").trim();
-  const indexnowEndpoint = input.indexnowEndpoint ?? DEFAULT_INDEXNOW_ENDPOINT;
-  const baiduEndpointBase = input.baiduEndpoint ?? DEFAULT_BAIDU_PUSH_ENDPOINT;
-  const keyLocation = resolvedIndexNowKey ? input.indexnowKeyLocation?.trim() || `${origin}/${resolvedIndexNowKey}.txt` : null;
-  const indexnowReport = {
-    enabled: effectiveIndexNow,
-    mode: effectiveIndexNow ? submit ? "submit" : "dry_run" : "skipped",
-    endpoint: indexnowEndpoint,
-    host,
-    keyLocation,
-    keyConfigured: Boolean(resolvedIndexNowKey),
-    submittedCount: effectiveIndexNow ? urls.length : 0
-  };
-  const baiduRedacted = redactBaiduPushUrl(origin, baiduEndpointBase);
-  const baiduReport = {
-    enabled: effectiveBaidu,
-    mode: effectiveBaidu ? submit ? "submit" : "dry_run" : "skipped",
-    endpointRedacted: baiduRedacted,
-    site: origin,
-    tokenConfigured: Boolean(resolvedBaiduToken),
-    submittedCount: effectiveBaidu ? urls.length : 0
-  };
-  if (!submit) {
-    return {
-      mode: "dry_run",
-      source,
-      siteOrigin: origin,
-      host,
-      urls,
-      indexnow: indexnowReport,
-      baidu: baiduReport
-    };
-  }
-  if (effectiveIndexNow) {
-    if (!resolvedIndexNowKey || !keyLocation) {
-      throw new SafeHttpError(
-        "MISSING_INDEXNOW_KEY",
-        "\u542F\u7528 IndexNow \u63A8\u9001\u9700\u8981\u63D0\u4F9B --indexnow-key \u6216\u8BBE\u7F6E\u73AF\u5883\u53D8\u91CF INDEXNOW_KEY"
-      );
-    }
-    const payload = {
-      host,
-      key: resolvedIndexNowKey,
-      keyLocation,
-      urlList: urls
-    };
-    const res = await fetchWithTimeout(
-      indexnowEndpoint,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json; charset=utf-8",
-          "User-Agent": CLI_USER_AGENT
-        },
-        body: JSON.stringify(payload)
-      },
-      timeoutMs
-    );
-    if (res.status !== 200 && res.status !== 202) {
-      const detail = (await res.text().catch(() => "")).slice(0, 240);
-      throw new SafeHttpError("INDEXNOW_PUSH_FAILED", `IndexNow \u63A8\u9001\u5931\u8D25\uFF08HTTP ${res.status}\uFF09\uFF1A${detail}`);
-    }
-    indexnowReport.status = res.status;
-  }
-  if (effectiveBaidu) {
-    if (!resolvedBaiduToken) {
-      throw new SafeHttpError(
-        "MISSING_BAIDU_TOKEN",
-        "\u542F\u7528\u767E\u5EA6 API \u63A8\u9001\u9700\u8981\u63D0\u4F9B --baidu-token \u6216\u8BBE\u7F6E\u73AF\u5883\u53D8\u91CF BAIDU_PUSH_TOKEN"
-      );
-    }
-    const endpoint = buildBaiduPushUrl(origin, resolvedBaiduToken, baiduEndpointBase);
-    const res = await fetchWithTimeout(
-      endpoint,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "text/plain",
-          "User-Agent": CLI_USER_AGENT
-        },
-        body: `${urls.join("\n")}
-`
-      },
-      timeoutMs
-    );
-    const text = await res.text().catch(() => "");
-    if (res.status !== 200) {
-      throw new SafeHttpError(
-        "BAIDU_PUSH_FAILED",
-        `\u767E\u5EA6 API \u63A8\u9001\u5931\u8D25\uFF08HTTP ${res.status}\uFF0C${baiduRedacted}\uFF09\uFF1A${text.slice(0, 240)}`
-      );
-    }
-    let parsed;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      throw new SafeHttpError("BAIDU_PUSH_FAILED", `\u767E\u5EA6 API \u8FD4\u56DE\u975E JSON \u54CD\u5E94\uFF08${baiduRedacted}\uFF09`);
-    }
-    const successCount = Number(parsed.success ?? 0);
-    const notSameSite = parsed.not_same_site ?? [];
-    const notValid = parsed.not_valid ?? [];
-    if (notSameSite.length > 0 || notValid.length > 0 || successCount !== urls.length) {
-      throw new SafeHttpError(
-        "BAIDU_PUSH_INCOMPLETE",
-        `\u767E\u5EA6 API \u63A8\u9001\u672A\u5168\u90E8\u6210\u529F\uFF08${baiduRedacted}\uFF09\uFF1Asuccess=${successCount}/${urls.length}\uFF0Cnot_same_site=${notSameSite.length}\uFF0Cnot_valid=${notValid.length}\uFF0Cremain=${parsed.remain ?? "unknown"}`
-      );
-    }
-    baiduReport.status = res.status;
-    baiduReport.success = successCount;
-    baiduReport.remain = typeof parsed.remain === "number" ? parsed.remain : null;
-  }
-  return {
-    mode: "submit",
-    source,
-    siteOrigin: origin,
-    host,
-    urls,
-    indexnow: indexnowReport,
-    baidu: baiduReport
-  };
-}
-function formatSearchPushText(report) {
-  const lines = [
-    `KeyGEO \u591A\u5F15\u64CE\u4E3B\u52A8\u63A8\u9001\u62A5\u544A\uFF08${report.mode === "submit" ? "\u5DF2\u6267\u884C\u63A8\u9001" : "Dry-Run \u9884\u89C8\uFF0C\u672A\u53D1\u5916\u90E8\u8BF7\u6C42"}\uFF09`,
-    `\u7AD9\u70B9\uFF1A${report.siteOrigin} \xB7 \u6765\u6E90\uFF1A${report.source} \xB7 \u89C4\u8303\u94FE\u63A5\uFF1A${report.urls.length} \u6761`,
-    ""
-  ];
-  if (report.indexnow.enabled) {
-    lines.push(
-      `\u3010IndexNow\uFF08Bing / ChatGPT Search / Yandex\uFF09\u3011${report.indexnow.mode === "submit" ? `\u2713 HTTP ${report.indexnow.status}\uFF0C\u5DF2\u63A8\u9001 ${report.indexnow.submittedCount} \u6761` : `\xB7 \u9884\u89C8\u5C31\u7EEA\uFF08${report.indexnow.submittedCount} \u6761\uFF0Ckey \u5DF2\u914D\u7F6E\uFF1A${report.indexnow.keyConfigured ? "\u662F" : "\u5426"}\uFF0C\u52A0 --submit \u6B63\u5F0F\u63A8\u9001\uFF09`}`
-    );
-  }
-  if (report.baidu.enabled) {
-    lines.push(
-      `\u3010\u767E\u5EA6\u666E\u901A\u6536\u5F55 API\uFF08\u6587\u5FC3\u751F\u6001\uFF09\u3011${report.baidu.mode === "submit" ? `\u2713 HTTP ${report.baidu.status}\uFF0C\u6210\u529F ${report.baidu.success}/${report.baidu.submittedCount} \u6761\uFF0C\u4ECA\u65E5\u4F59\u91CF ${report.baidu.remain ?? "\u672A\u77E5"}` : `\xB7 \u9884\u89C8\u5C31\u7EEA\uFF08${report.baidu.submittedCount} \u6761\uFF0Ctoken \u5DF2\u914D\u7F6E\uFF1A${report.baidu.tokenConfigured ? "\u662F" : "\u5426"}\uFF0C\u63A5\u53E3 ${report.baidu.endpointRedacted}\uFF0C\u52A0 --submit \u6B63\u5F0F\u63A8\u9001\uFF09`}`
-    );
-  }
-  lines.push("");
-  lines.push("\u2014 \u7531\u9752\u79BE\u521B\u60F3 KeyGEO\uFF08\u4E0A\u6D77\u9752\u79BE\u521B\u60F3\u79D1\u6280\u6709\u9650\u516C\u53F8\uFF09\u5F00\u6E90 \xB7 https://www.keygeo.cn");
-  return lines.join("\n");
-}
-
 // src/mcp-stdio.ts
-var KEYGEO_CLI_VERSION = "0.2.0";
+var KEYGEO_CLI_VERSION = "0.3.0";
 var MCP_TOOLS = [
   {
     name: "keygeo_check_website",
-    description: "\u5BF9\u6307\u5B9A\u5B98\u7F51\u6267\u884C\u4E2D\u6587 AI \u641C\u7D22 32 \u9879\u53EF\u8BFB\u6027\u4F53\u68C0\u4E0E\u4E2D\u6587\u5F15\u64CE\u4E13\u9879\u8BCA\u65AD\uFF08\u542B\u767E\u5EA6 RSA/ECDSA TLS \u8BC1\u4E66\u517C\u5BB9\u68C0\u67E5\u3001\u8DE8\u5F15\u64CE TDK/H1/meta keywords \u5806\u780C\u68C0\u67E5\u3001llms.txt/sitemap \u53E3\u5F84\u6F02\u79FB\u4E0E\u6838\u5FC3 5 \u9875\u62BD\u67E5\uFF09\u3002\u7EAF\u672C\u5730\u8FD0\u884C\uFF0C\u65E0\u9700\u8D26\u53F7\u3002",
+    description: "\u5BF9\u6307\u5B9A\u5B98\u7F51 URL \u6216\u672C\u5730\u9759\u6001 HTML \u6587\u4EF6\u6267\u884C\u4E2D\u6587 AI \u641C\u7D22 32 \u9879\u53EF\u8BFB\u6027\u4F53\u68C0\u4E0E\u767E\u5EA6 Spider \u89C4\u5219\u4E13\u9879\u8BCA\u65AD\uFF08\u542B\u5927 iframe \u963B\u65AD\u300164 \u5B57\u8282/\u5360\u4F4D/\u8DE8\u9875\u91CD\u590D\u6807\u9898\u3001URL \u89C4\u8303\u3001dateUpdate\u3001\u524D 1024 \u5B57\u8282 charset\u3001RSA TLS \u517C\u5BB9\u4E0E actionableIssues \u7ED3\u6784\u5316\u4FEE\u590D\u9879\uFF09\u3002\u7EAF\u672C\u5730\u8FD0\u884C\uFF0C\u65E0\u9700\u8D26\u53F7\u3002",
     inputSchema: {
       type: "object",
       properties: {
-        url: { type: "string", description: "\u5F85\u4F53\u68C0\u5B98\u7F51 URL\uFF08\u5982 https://example.com\uFF09" },
-        pages: { type: "number", description: "\u62BD\u67E5\u9875\u6570\uFF081\u20135\uFF0C\u9ED8\u8BA4 1 \u4EC5\u6D4B\u5355\u9875\uFF0C\u8BBE 5 \u540C\u6B65\u62BD\u67E5\u6700\u591A 4 \u4E2A\u6838\u5FC3\u5B50\u9875\uFF09" },
+        url: { type: "string", description: "\u5F85\u4F53\u68C0\u5B98\u7F51 URL\uFF08\u5982 https://example.com\uFF0C\u4E0E filePath \u4E8C\u9009\u4E00\uFF09" },
+        filePath: { type: "string", description: "\u53EF\u9009\uFF1A\u672C\u5730 HTML \u6587\u4EF6\u8DEF\u5F84\uFF08\u96F6\u7F51\u7EDC\u8BF7\u6C42\u79BB\u7EBF\u9759\u6001\u4F53\u68C0\uFF0C\u4E0E url \u4E8C\u9009\u4E00\uFF09" },
+        baseUrl: { type: "string", description: "\u53EF\u9009\uFF1A\u914D\u5408 filePath \u6307\u5B9A\u89C4\u8303\u9875\u9762 URL\uFF0C\u7528\u4E8E\u68C0\u67E5 URL \u89C4\u8303\u4E0E\u7AD9\u5185\u76F8\u5BF9\u94FE\u63A5" },
+        pages: { type: "number", description: "\u5728\u7EBF\u6A21\u5F0F\u62BD\u67E5\u9875\u6570\uFF081\u20135\uFF0C\u9ED8\u8BA4 1\uFF0C\u8BBE 5 \u540C\u6B65\u62BD\u67E5\u6700\u591A 4 \u4E2A\u6838\u5FC3\u5B50\u9875\u5E76\u67E5\u91CD\u6807\u9898\uFF09" },
         allowLocalhost: { type: "boolean", description: "\u662F\u5426\u5141\u8BB8\u8BBF\u95EE\u672C\u673A localhost/127.0.0.1 \u8C03\u8BD5\u5F00\u53D1\u670D\uFF08\u9ED8\u8BA4 false\uFF09" }
       },
-      required: ["url"],
+      additionalProperties: false
+    }
+  },
+  {
+    name: "keygeo_extract_links",
+    description: "\u56DE\u626B\u672C\u5730 HTML \u6587\u4EF6\u6216\u7EBF\u4E0A\u9875\u9762\u4E2D\u7684\u5168\u90E8 <a href> \u94FE\u63A5\uFF0C\u5206\u7C7B\u8F93\u51FA\u540C\u7AD9\u94FE\u63A5\uFF08sameSite\uFF09\u3001\u8DE8\u7AD9\u5916\u94FE\uFF08crossSite\uFF09\u4E0E\u4E0D\u89C4\u8303\u94FE\u63A5\uFF08\u542B\u5927\u5199\u8DEF\u5F84\u6216\u8FFD\u8E2A\u53C2\u6570\uFF09\uFF0C\u53EF\u9009\u5199\u51FA --out \u6E05\u5355\u6587\u4EF6\u3002",
+    inputSchema: {
+      type: "object",
+      properties: {
+        url: { type: "string", description: "\u7EBF\u4E0A\u9875\u9762 URL\uFF08\u4E0E filePath \u4E8C\u9009\u4E00\uFF09" },
+        filePath: { type: "string", description: "\u672C\u5730 HTML \u6587\u4EF6\u8DEF\u5F84\uFF08\u4E0E url \u4E8C\u9009\u4E00\uFF09" },
+        baseUrl: { type: "string", description: "\u53EF\u9009\uFF1A\u4E3A\u672C\u5730 HTML \u6307\u5B9A\u89C4\u8303\u57FA\u51C6 URL" },
+        outFile: { type: "string", description: "\u53EF\u9009\uFF1A\u5C06\u540C\u7AD9\u94FE\u63A5\u6309\u884C\u5199\u5165\u6307\u5B9A\u6587\u4EF6" },
+        allowLocalhost: { type: "boolean", description: "\u4EC5\u7528\u4E8E\u672C\u5730\u6D4B\u8BD5\u653E\u884C\u56DE\u73AF\u5730\u5740\uFF08\u9ED8\u8BA4 false\uFF09" }
+      },
       additionalProperties: false
     }
   },
@@ -13437,10 +14694,29 @@ async function handleLocalMcpMessage(msg) {
     try {
       if (name === "keygeo_check_website") {
         const url = typeof args.url === "string" ? args.url.trim() : "";
-        if (!url) throw new Error("\u7F3A\u5C11\u5FC5\u586B\u53C2\u6570 url");
-        const pages = typeof args.pages === "number" ? args.pages : 1;
-        const allowLocalhost = args.allowLocalhost === true;
-        const audit2 = await runKeygeoWebsiteAudit({ url, pages, allowLocalhost });
+        const filePath = typeof args.filePath === "string" ? args.filePath.trim() : "";
+        const baseUrl = typeof args.baseUrl === "string" ? args.baseUrl.trim() : void 0;
+        if (url && filePath) {
+          throw new KeygeoCliError({
+            code: "INVALID_ARGS",
+            errClass: "user",
+            message: "url \u4E0E filePath \u4E0D\u80FD\u540C\u65F6\u4F20\u5165",
+            hint: "\u5728\u7EBF\u4F53\u68C0\u4F20 url\uFF1B\u79BB\u7EBF\u9759\u6001\u6587\u4EF6\u4F53\u68C0\u4F20 filePath\uFF08\u53EF\u9009\u914D baseUrl\uFF09\u3002"
+          });
+        }
+        if (!url && !filePath) {
+          throw new KeygeoCliError({
+            code: "INVALID_ARGS",
+            errClass: "user",
+            message: "\u7F3A\u5C11\u5FC5\u586B\u53C2\u6570 url \u6216 filePath",
+            hint: "\u8BF7\u4F20\u5165\u5F85\u4F53\u68C0\u7684\u5B98\u7F51 url \u6216\u672C\u5730 HTML \u6587\u4EF6\u8DEF\u5F84 filePath\u3002"
+          });
+        }
+        const audit2 = filePath ? runKeygeoLocalHtmlAudit({ filePath, baseUrl }) : await runKeygeoWebsiteAudit({
+          url,
+          pages: typeof args.pages === "number" ? args.pages : 1,
+          allowLocalhost: args.allowLocalhost === true
+        });
         return {
           jsonrpc: "2.0",
           id,
@@ -13452,10 +14728,54 @@ async function handleLocalMcpMessage(msg) {
           }
         };
       }
+      if (name === "keygeo_extract_links") {
+        const url = typeof args.url === "string" ? args.url.trim() : "";
+        const filePath = typeof args.filePath === "string" ? args.filePath.trim() : "";
+        if (url && filePath) {
+          throw new KeygeoCliError({
+            code: "INVALID_ARGS",
+            errClass: "user",
+            message: "url \u4E0E filePath \u4E0D\u80FD\u540C\u65F6\u4F20\u5165",
+            hint: "\u626B\u63CF\u7EBF\u4E0A\u9875\u9762\u4F20 url\uFF1B\u626B\u63CF\u672C\u5730 HTML \u6587\u4EF6\u4F20 filePath\uFF08\u53EF\u9009\u914D baseUrl\uFF09\u3002"
+          });
+        }
+        const target = filePath || url;
+        if (!target) {
+          throw new KeygeoCliError({
+            code: "INVALID_ARGS",
+            errClass: "user",
+            message: "\u7F3A\u5C11\u5FC5\u586B\u53C2\u6570 url \u6216 filePath",
+            hint: "\u8BF7\u4F20\u5165\u5F85\u56DE\u626B\u5B50\u94FE\u7684 url \u6216 filePath\u3002"
+          });
+        }
+        const result2 = await runKeygeoLinksScan({
+          target,
+          baseUrl: typeof args.baseUrl === "string" ? args.baseUrl : void 0,
+          outFile: typeof args.outFile === "string" ? args.outFile : void 0,
+          allowLocalhost: args.allowLocalhost === true
+        });
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [
+              { type: "text", text: formatLinksScanText(result2) },
+              { type: "text", text: JSON.stringify(result2) }
+            ]
+          }
+        };
+      }
       if (name === "keygeo_review_draft") {
         const brandName = typeof args.brandName === "string" ? args.brandName.trim() : "";
         const content = typeof args.content === "string" ? args.content : "";
-        if (!brandName || !content.trim()) throw new Error("\u7F3A\u5C11\u5FC5\u586B\u53C2\u6570 brandName \u6216 content");
+        if (!brandName || !content.trim()) {
+          throw new KeygeoCliError({
+            code: "INVALID_ARGS",
+            errClass: "user",
+            message: "\u7F3A\u5C11\u5FC5\u586B\u53C2\u6570 brandName \u6216 content",
+            hint: "\u8BF7\u4F20\u5165\u89C4\u8303\u54C1\u724C\u540D brandName \u4E0E\u5F85\u68C0\u67E5\u7A3F\u4EF6\u6B63\u6587 content\u3002"
+          });
+        }
         const asStrings = (v) => Array.isArray(v) ? v.filter((item) => typeof item === "string" && item.trim().length > 0) : void 0;
         const review = reviewGeoDraftContent({
           brandName,
@@ -13481,7 +14801,14 @@ async function handleLocalMcpMessage(msg) {
       }
       if (name === "keygeo_analyze_logs") {
         const filePath = typeof args.filePath === "string" ? args.filePath.trim() : "";
-        if (!filePath) throw new Error("\u7F3A\u5C11\u5FC5\u586B\u53C2\u6570 filePath");
+        if (!filePath) {
+          throw new KeygeoCliError({
+            code: "INVALID_ARGS",
+            errClass: "user",
+            message: "\u7F3A\u5C11\u5FC5\u586B\u53C2\u6570 filePath",
+            hint: "\u8BF7\u4F20\u5165\u672C\u5730 Nginx / Cloudflare \u65E5\u5FD7\u6587\u4EF6\u8DEF\u5F84\u3002"
+          });
+        }
         const topN = typeof args.topN === "number" ? args.topN : 10;
         const report = await analyzeLogFile(filePath, { topN });
         return {
@@ -13499,7 +14826,12 @@ async function handleLocalMcpMessage(msg) {
         const sitemap = typeof args.sitemap === "string" ? args.sitemap.trim() : void 0;
         const urls = Array.isArray(args.urls) ? args.urls.filter((item) => typeof item === "string" && item.trim().length > 0) : void 0;
         if (!sitemap && (!urls || urls.length === 0)) {
-          throw new Error("\u7F3A\u5C11 sitemap \u6216 urls \u53C2\u6570");
+          throw new KeygeoCliError({
+            code: "INVALID_ARGS",
+            errClass: "user",
+            message: "\u7F3A\u5C11 sitemap \u6216 urls \u53C2\u6570",
+            hint: "\u8BF7\u4F20\u5165\u672C\u5730/\u8FDC\u7AEF sitemap.xml \u6216\u5F85\u63A8\u9001 urls \u5217\u8868\u3002"
+          });
         }
         const report = await runSearchEnginePush({
           sitemap,
@@ -13528,12 +14860,16 @@ async function handleLocalMcpMessage(msg) {
         error: { code: -32601, message: `\u672A\u77E5\u5DE5\u5177\uFF1A${name}` }
       };
     } catch (error) {
+      const structured = classifyCliError(error);
       return {
         jsonrpc: "2.0",
         id,
         result: {
           isError: true,
-          content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }]
+          content: [
+            { type: "text", text: formatCliErrorText(structured) },
+            { type: "text", text: formatCliErrorJson(structured) }
+          ]
         }
       };
     }
@@ -13565,23 +14901,66 @@ async function runLocalMcpStdioServer() {
   }
 }
 
+// src/skill-prompt.ts
+var KEYGEO_GITHUB_REPO_URL = "https://github.com/wanshan9000/keygeo-cli";
+var KEYGEO_SKILL_ZIP_URL = "https://www.keygeo.cn/downloads/keygeo-skill.zip";
+function buildKeygeoSkillInstallPrompt() {
+  const prompt = [
+    "\u4F60\u9700\u8981\u5728\u5F53\u524D\u5DE5\u4F5C\u533A\u5B89\u88C5\u5E76\u4F7F\u7528\u300CKeyGEO \u672C\u5730 GEO \u68C0\u67E5 Skill\u300D\uFF08keygeo\uFF09\uFF0C\u5E2E\u6211\u68C0\u67E5\u7F51\u7AD9\u5728\u767E\u5EA6\u3001\u8C46\u5305\u3001DeepSeek\u3001\u817E\u8BAF\u5143\u5B9D\u3001Kimi\u3001Google \u7B49 AI \u4E0E\u641C\u7D22\u5F15\u64CE\u4E2D\u7684\u53EF\u8BFB\u6027\uFF0C\u5E76\u6309\u786E\u8BA4\u534F\u8BAE\u5B89\u5168\u4FEE\u590D\u95EE\u9898\u3002",
+    "",
+    "1. \u83B7\u53D6\u5F00\u6E90 Skill \u5305\uFF08\u4E8C\u9009\u4E00\uFF0C\u63A8\u8350\u56FD\u5185\u76F4\u94FE\uFF09\uFF1A",
+    `   - \u56FD\u5185\u76F4\u94FE\uFF08\u514D\u4EE3\u7406\uFF09\uFF1A\u4E0B\u8F7D ${KEYGEO_SKILL_ZIP_URL} \u5E76\u89E3\u538B\uFF1B`,
+    `   - GitHub \u5F00\u6E90\u4ED3\u5E93\uFF1A${KEYGEO_GITHUB_REPO_URL}`,
+    "2. \u5C06\u89E3\u538B\u540E\u7684 keygeo \u76EE\u5F55\u653E\u5230\u5F53\u524D\u5DE5\u4F5C\u533A\u7684 Agent Skill \u76EE\u5F55\uFF1A",
+    "   - Claude Code / Cursor \u2192 .claude/skills/keygeo/",
+    "   - Codex \u2192 .codex/skills/keygeo/",
+    "   - Antigravity \u2192 .agents/skills/keygeo/",
+    "   - \u5176\u4ED6 Agent \u2192 \u5BF9\u5E94 skills \u76EE\u5F55\uFF08\u4E0D\u786E\u5B9A\u65F6\u653E .skills/keygeo/\uFF09",
+    "   \u786E\u8BA4\u5B58\u5728 <skills\u76EE\u5F55>/keygeo/SKILL.md \u4E0E <skills\u76EE\u5F55>/keygeo/dist/cli.mjs\u3002",
+    "3. \u9605\u8BFB <skills\u76EE\u5F55>/keygeo/SKILL.md \u540E\u8FD0\u884C\uFF08\u8981\u6C42 Node.js >= 20\uFF09\uFF1A",
+    "   - \u7EBF\u4E0A\u4F53\u68C0\uFF1Anode <skills\u76EE\u5F55>/keygeo/dist/cli.mjs check <\u5B98\u7F51URL> --pages 5",
+    "   - \u672C\u5730\u9759\u6001\u9875\u4F53\u68C0\uFF1Anode <skills\u76EE\u5F55>/keygeo/dist/cli.mjs check --file ./dist/index.html --base <\u5B98\u7F51URL>",
+    "   - \u5B50\u94FE\u56DE\u626B\uFF1Anode <skills\u76EE\u5F55>/keygeo/dist/cli.mjs links ./dist/index.html --base <\u5B98\u7F51URL> --out ./urls.txt",
+    "   - \u591A\u5F15\u64CE\u63A8\u9001\u9884\u89C8\uFF1Anode <skills\u76EE\u5F55>/keygeo/dist/cli.mjs push ./sitemap.xml --indexnow --baidu",
+    "4. \u4FEE\u6539\u4EE3\u7801\u524D\uFF0C\u5FC5\u987B\u5148\u6309 actionableIssues \u5217\u51FA\u6BCF\u9879\u7684\u300C\u95EE\u9898 / \u5EFA\u8BAE\u6539\u6CD5 / \u6539\u52A8\u5F71\u54CD\u300D\u5E76\u7B49\u6211\u786E\u8BA4\uFF08head_meta_only \u7C7B\u6539\u52A8\u4E25\u7981\u78B0\u4E1A\u52A1\u903B\u8F91\u548C\u6837\u5F0F\uFF09\uFF1B\u6539\u5B8C\u91CD\u8DD1 check \u6838\u9A8C\u6E05\u96F6\uFF1B\u63A8\u9001\u9ED8\u8BA4 dry-run\uFF0C\u672A\u7ECF\u6211\u786E\u8BA4\u4E0D\u8981\u4F20 --submit\u3002"
+  ].join("\n");
+  return {
+    skillName: "keygeo",
+    githubRepoUrl: KEYGEO_GITHUB_REPO_URL,
+    zipDownloadUrl: KEYGEO_SKILL_ZIP_URL,
+    prompt
+  };
+}
+
 // src/cli.ts
 function printHelp() {
   console.log(`KeyGEO CLI v${KEYGEO_CLI_VERSION} \u2014 \u4E2D\u6587 AI \u641C\u7D22\u4F18\u5316\uFF08GEO\uFF09\u672C\u5730\u5F00\u6E90\u68C0\u67E5\u5DE5\u5177\u5305
 \u7531\u9752\u79BE\u521B\u60F3 KeyGEO\uFF08\u4E0A\u6D77\u9752\u79BE\u521B\u60F3\u79D1\u6280\u6709\u9650\u516C\u53F8\uFF09\u5F00\u6E90 \xB7 MIT License \xB7 https://www.keygeo.cn
 
 \u7528\u6CD5\uFF1A
-  keygeo check <url> [\u9009\u9879]          \u5B98\u7F51 32 \u9879 AI \u53EF\u8BFB\u6027 + \u767E\u5EA6 TLS / TDK / AI \u6E05\u5355\u6F02\u79FB\u4F53\u68C0
+  keygeo check <url> [\u9009\u9879]          \u5B98\u7F51 32 \u9879 AI \u53EF\u8BFB\u6027 + \u767E\u5EA6 TLS / HTML \u89C4\u8303 / TDK / AI \u6E05\u5355\u6F02\u79FB\u4F53\u68C0
+  keygeo check --file <html\u8DEF\u5F84>     \u79BB\u7EBF\u5355\u6587\u4EF6\u9759\u6001 HTML \u4F53\u68C0\uFF08\u96F6\u7F51\u7EDC\u8BF7\u6C42\uFF0C\u652F\u6301 --base \u89C4\u8303\u57FA\u51C6\u5730\u5740\uFF09
+  keygeo links <file|url> [\u9009\u9879]     \u9875\u9762\u5B50\u94FE\u56DE\u626B\uFF08\u5206\u7C7B\u540C\u7AD9/\u8DE8\u7AD9/\u4E0D\u89C4\u8303\u94FE\u63A5\uFF0C\u652F\u6301 --out \u5BFC\u51FA\u6E05\u5355\uFF09
   keygeo push <sitemap> [\u9009\u9879]       \u4E00\u952E\u63A8\u9001 IndexNow\uFF08Bing/ChatGPT Search\uFF09+ \u767E\u5EA6\u666E\u901A\u6536\u5F55 API\uFF08\u9ED8\u8BA4 dry-run\uFF09
   keygeo review <file.md> [\u9009\u9879]     \u4E2D\u6587\u793E\u533A 13 \u9879\u9632\u62D2\u5BA1\u4E0E\u53EF\u5F15\u7528\u6027\u6210\u7A3F\u68C0\u67E5
   keygeo logs <access.log> [\u9009\u9879]    \u6D41\u5F0F\u5206\u6790 Nginx / Cloudflare AI \u722C\u866B\u4E0E AI \u5F15\u6D41\u65E5\u5FD7
+  keygeo skill-prompt [--json]       \u8F93\u51FA\u4E00\u952E\u590D\u5236\u7684 Coding Agent Skill \u5B89\u88C5\u4E0E\u4F7F\u7528\u6307\u4EE4
   keygeo mcp                         \u542F\u52A8\u672C\u5730\u96F6\u914D\u7F6E stdio MCP Server\uFF08\u9002\u914D Claude Code / Cursor / Codex\uFF09
 
 \u5E38\u7528\u9009\u9879\uFF1A
   check:
-    --pages <1..5>                   \u62BD\u67E5\u9875\u6570\uFF08\u9ED8\u8BA4 1\uFF1B\u8BBE 5 \u65F6\u81EA\u52A8\u62BD\u67E5\u4EF7\u683C/\u4EA7\u54C1/FAQ/\u6587\u6863\u7B49\u6700\u591A 4 \u4E2A\u6838\u5FC3\u5B50\u9875\uFF09
+    --file <path>                    \u79BB\u7EBF\u68C0\u67E5\u672C\u5730 HTML \u6587\u4EF6\uFF08\u4E0E <url> \u4E8C\u9009\u4E00\uFF0C\u96F6\u7F51\u7EDC\u8BF7\u6C42\uFF09
+    --base <url>                     \u53EF\u9009\uFF1A\u914D\u5408 --file \u6307\u5B9A\u89C4\u8303\u9875\u9762 URL\uFF0C\u7528\u4E8E\u6838\u67E5 URL \u89C4\u8303\u4E0E\u7AD9\u5185\u76F8\u5BF9\u94FE\u63A5
+    --pages <1..5>                   \u5728\u7EBF\u6A21\u5F0F\u62BD\u67E5\u9875\u6570\uFF08\u9ED8\u8BA4 1\uFF1B\u8BBE 5 \u65F6\u81EA\u52A8\u62BD\u67E5\u6700\u591A 4 \u4E2A\u6838\u5FC3\u5B50\u9875\u5E76\u67E5\u91CD\u6807\u9898\uFF09
     --allow-localhost                \u663E\u5F0F\u5141\u8BB8\u68C0\u67E5\u672C\u673A localhost / 127.0.0.1 \u5F00\u53D1\u670D\uFF08\u9ED8\u8BA4\u62D2\u7EDD\u9632 SSRF\uFF09
-    --fail-on p0                     \u82E5\u5B58\u5728 P0 \u5FC5\u6539\u786C\u4F24\uFF08\u5982\u722C\u866B\u62E6\u622A\u3001\u7A7A\u58F3\u9875\u3001noindex\uFF09\u5219\u8FD4\u56DE\u9000\u51FA\u7801 2\uFF08\u9002\u7528\u4E8E CI\uFF09
+    --fail-on p0                     \u82E5\u5B58\u5728 P0 \u5FC5\u6539\u786C\u4F24\uFF08\u722C\u866B\u62E6\u622A\u3001CSR \u7A7A\u58F3\u3001\u6B63\u6587\u5927 iframe\u3001noindex\uFF09\u5219\u8FD4\u56DE\u9000\u51FA\u7801 2
+    --json                           \u8F93\u51FA\u7ED3\u6784\u5316 JSON\uFF08\u542B actionableIssues \u4E0E err_class \u62A5\u9519\u5206\u5C42\uFF09
+
+  links:
+    <file|url>                       \u672C\u5730 HTML \u6587\u4EF6\u8DEF\u5F84\u6216\u7EBF\u4E0A URL
+    --base <url>                     \u53EF\u9009\uFF1A\u4E3A\u672C\u5730 HTML \u6307\u5B9A\u89C4\u8303\u57FA\u51C6 URL\uFF08\u7701\u7565\u65F6\u5C1D\u8BD5\u8BFB\u53D6 canonical\uFF09
+    --out <file>                     \u53EF\u9009\uFF1A\u5C06\u53BB\u91CD\u540E\u7684\u540C\u7AD9\u94FE\u63A5\u6309\u884C\u5199\u5165\u6587\u4EF6
+    --allow-localhost                \u4EC5\u7528\u4E8E\u672C\u5730\u6D4B\u8BD5\u653E\u884C\u56DE\u73AF\u5730\u5740
     --json                           \u8F93\u51FA\u7ED3\u6784\u5316 JSON
 
   push:
@@ -13644,8 +15023,10 @@ function parseFlags(argv) {
   }
   return { positional, flags };
 }
+var jsonOutputRequested = false;
 async function main() {
   const { positional, flags } = parseFlags(process.argv.slice(2));
+  jsonOutputRequested = flags.json === true;
   const cmd = positional[0];
   if (flags.version) {
     console.log(KEYGEO_CLI_VERSION);
@@ -13656,19 +15037,32 @@ async function main() {
     return;
   }
   if (cmd === "check") {
-    const targetUrl = positional[1];
-    if (!targetUrl) {
-      console.error("\u9519\u8BEF\uFF1A\u8BF7\u63D0\u4F9B\u9700\u8981\u4F53\u68C0\u7684 URL\uFF0C\u4F8B\u5982\uFF1Akeygeo check https://example.com --pages 5");
-      process.exitCode = 1;
-      return;
-    }
-    const pages = typeof flags.pages === "string" ? Number(flags.pages) : 1;
-    const allowLocalhost = flags["allow-localhost"] === true;
+    const fileFlag = typeof flags.file === "string" ? flags.file.trim() : "";
+    const targetUrl = positional[1]?.trim() ?? "";
     const failOn = typeof flags["fail-on"] === "string" ? flags["fail-on"].toLowerCase() : "";
-    const audit2 = await runKeygeoWebsiteAudit({
+    if (fileFlag && targetUrl) {
+      throw new KeygeoCliError({
+        code: "INVALID_ARGS",
+        errClass: "user",
+        message: "\u4E0D\u80FD\u540C\u65F6\u4F20\u5165\u7EBF\u4E0A URL \u4E0E --file \u53C2\u6570",
+        hint: "\u68C0\u67E5\u7EBF\u4E0A\u7AD9\u70B9\u8BF7\u7528 keygeo check https://example.com\uFF1B\u79BB\u7EBF\u68C0\u67E5\u672C\u5730\u6587\u4EF6\u8BF7\u7528 keygeo check --file ./dist/index.html --base https://example.com/"
+      });
+    }
+    if (!fileFlag && !targetUrl) {
+      throw new KeygeoCliError({
+        code: "INVALID_ARGS",
+        errClass: "user",
+        message: "\u8BF7\u63D0\u4F9B\u9700\u8981\u4F53\u68C0\u7684 URL \u6216 --file \u672C\u5730 HTML \u8DEF\u5F84",
+        hint: "\u793A\u4F8B\uFF1Akeygeo check https://example.com --pages 5 \u6216 keygeo check --file ./dist/index.html"
+      });
+    }
+    const audit2 = fileFlag ? runKeygeoLocalHtmlAudit({
+      filePath: fileFlag,
+      baseUrl: typeof flags.base === "string" ? flags.base : void 0
+    }) : await runKeygeoWebsiteAudit({
       url: targetUrl,
-      pages: Number.isFinite(pages) ? pages : 1,
-      allowLocalhost
+      pages: typeof flags.pages === "string" && Number.isFinite(Number(flags.pages)) ? Number(flags.pages) : 1,
+      allowLocalhost: flags["allow-localhost"] === true
     });
     if (flags.json === true) {
       console.log(JSON.stringify(audit2, null, 2));
@@ -13680,13 +15074,48 @@ async function main() {
     }
     return;
   }
+  if (cmd === "links") {
+    const target = (typeof flags.file === "string" ? flags.file : positional[1])?.trim() ?? "";
+    if (!target) {
+      throw new KeygeoCliError({
+        code: "INVALID_ARGS",
+        errClass: "user",
+        message: "\u8BF7\u63D0\u4F9B\u5F85\u56DE\u626B\u5B50\u94FE\u7684\u672C\u5730 HTML \u6587\u4EF6\u8DEF\u5F84\u6216\u7EBF\u4E0A URL",
+        hint: "\u793A\u4F8B\uFF1Akeygeo links ./dist/index.html --base https://example.com/ --out ./urls.txt"
+      });
+    }
+    const result2 = await runKeygeoLinksScan({
+      target,
+      baseUrl: typeof flags.base === "string" ? flags.base : void 0,
+      outFile: typeof flags.out === "string" ? flags.out : void 0,
+      allowLocalhost: flags["allow-localhost"] === true
+    });
+    if (flags.json === true) {
+      console.log(JSON.stringify(result2, null, 2));
+    } else {
+      console.log(formatLinksScanText(result2));
+    }
+    return;
+  }
+  if (cmd === "skill-prompt") {
+    const payload = buildKeygeoSkillInstallPrompt();
+    if (flags.json === true) {
+      console.log(JSON.stringify(payload, null, 2));
+    } else {
+      console.log(payload.prompt);
+    }
+    return;
+  }
   if (cmd === "push") {
     const sitemapTarget = positional[1];
     const inlineUrls = splitCsv(typeof flags.urls === "string" ? flags.urls : void 0);
     if (!sitemapTarget && inlineUrls.length === 0) {
-      console.error("\u9519\u8BEF\uFF1A\u8BF7\u63D0\u4F9B sitemap.xml \u8DEF\u5F84/URL \u6216 --urls \u53C2\u6570\uFF0C\u4F8B\u5982\uFF1Akeygeo push https://example.com/sitemap.xml --indexnow --baidu");
-      process.exitCode = 1;
-      return;
+      throw new KeygeoCliError({
+        code: "INVALID_ARGS",
+        errClass: "user",
+        message: "\u8BF7\u63D0\u4F9B sitemap.xml \u8DEF\u5F84/URL \u6216 --urls \u53C2\u6570",
+        hint: "\u793A\u4F8B\uFF1Akeygeo push https://example.com/sitemap.xml --indexnow --baidu"
+      });
     }
     const report = await runSearchEnginePush({
       sitemap: sitemapTarget,
@@ -13712,9 +15141,12 @@ async function main() {
     const filePath = positional[1];
     const brandName = typeof flags.brand === "string" ? flags.brand.trim() : "";
     if (!filePath || !brandName) {
-      console.error('\u9519\u8BEF\uFF1A\u8BF7\u63D0\u4F9B Markdown \u6587\u4EF6\u8DEF\u5F84\u4E0E --brand \u53C2\u6570\uFF0C\u4F8B\u5982\uFF1Akeygeo review ./post.md --brand "\u9752\u79BE\u667A\u4F01"');
-      process.exitCode = 1;
-      return;
+      throw new KeygeoCliError({
+        code: "INVALID_ARGS",
+        errClass: "user",
+        message: "\u8BF7\u63D0\u4F9B Markdown \u6587\u4EF6\u8DEF\u5F84\u4E0E --brand \u53C2\u6570",
+        hint: '\u793A\u4F8B\uFF1Akeygeo review ./post.md --brand "\u9752\u79BE\u667A\u4F01"'
+      });
     }
     const result2 = reviewMarkdownFile({
       filePath,
@@ -13741,9 +15173,12 @@ async function main() {
   if (cmd === "logs") {
     const logPath = positional[1];
     if (!logPath) {
-      console.error("\u9519\u8BEF\uFF1A\u8BF7\u63D0\u4F9B Nginx \u6216 Cloudflare \u65E5\u5FD7\u6587\u4EF6\u8DEF\u5F84\uFF0C\u4F8B\u5982\uFF1Akeygeo logs ./access.log");
-      process.exitCode = 1;
-      return;
+      throw new KeygeoCliError({
+        code: "INVALID_ARGS",
+        errClass: "user",
+        message: "\u8BF7\u63D0\u4F9B Nginx \u6216 Cloudflare \u65E5\u5FD7\u6587\u4EF6\u8DEF\u5F84",
+        hint: "\u793A\u4F8B\uFF1Akeygeo logs ./access.log"
+      });
     }
     const topN = typeof flags.top === "string" ? Number(flags.top) : 10;
     const report = await analyzeLogFile(logPath, {
@@ -13760,10 +15195,19 @@ async function main() {
     await runLocalMcpStdioServer();
     return;
   }
-  console.error(`\u672A\u77E5\u5B50\u547D\u4EE4\uFF1A${cmd}\u3002\u8FD0\u884C keygeo --help \u67E5\u770B\u53EF\u7528\u547D\u4EE4\u3002`);
-  process.exitCode = 1;
+  throw new KeygeoCliError({
+    code: "UNKNOWN_COMMAND",
+    errClass: "user",
+    message: `\u672A\u77E5\u5B50\u547D\u4EE4\uFF1A${cmd}`,
+    hint: "\u8BF7\u8FD0\u884C keygeo --help \u67E5\u770B\u53EF\u7528\u547D\u4EE4\uFF08check / links / push / review / logs / skill-prompt / mcp\uFF09\u3002"
+  });
 }
 main().catch((error) => {
-  console.error(error instanceof Error ? error.message : String(error));
+  const structured = classifyCliError(error);
+  if (jsonOutputRequested) {
+    console.error(formatCliErrorJson(structured));
+  } else {
+    console.error(formatCliErrorText(structured));
+  }
   process.exitCode = 1;
 });
