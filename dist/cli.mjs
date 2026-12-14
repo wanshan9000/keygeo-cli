@@ -5773,6 +5773,29 @@ var ICP_PATTERN = /([一-龥（）()]{4,40}?(?:股份有限公司|有限责任�
 var MAX_TITLE_OR_HEADING_CHARS = 1e3;
 var MAX_ANCHOR_TEXT_CHARS = 200;
 var MAX_JSON_LD_CHARS = 2e5;
+var MAX_INLINE_ANALYTICS_CHARS = 8192;
+var MAX_SCRIPT_SRCS = 100;
+var MAX_ANALYTICS_HINTS = 20;
+var INLINE_ANALYTICS_PATTERNS = [
+  ["hm.baidu.com", "baidu_hm"],
+  ["googletagmanager.com/gtag", "google_analytics"],
+  ["googletagmanager.com/gtm", "gtm"],
+  ["google-analytics.com", "google_analytics"],
+  ["gtag(", "google_analytics"],
+  ["cnzz.com", "cnzz"],
+  ["umeng.com", "cnzz"],
+  ["51.la", "51la"],
+  ["clarity.ms", "clarity"],
+  ["plausible.io", "plausible"],
+  ["umami", "umami"],
+  ["matomo", "matomo"],
+  ["piwik", "matomo"],
+  ["sensorsdata", "sensors"],
+  ["growingio", "growingio"],
+  ["cloudflareinsights.com", "cloudflare_analytics"],
+  ["posthog", "posthog"],
+  ["bytegoofy.com/goofy/ttzz/push.js", "toutiao_ttzz"]
+];
 var WHITESPACE_RUN_RE = /\s{1,1000}/g;
 var NON_PROSE_ELEMENTS = /* @__PURE__ */ new Set(["script", "style", "title", "textarea"]);
 function attrsToRecord(attrs) {
@@ -5800,6 +5823,8 @@ function inspectHtmlDocument(html) {
   const images = [];
   const anchors = [];
   let scriptCount = 0;
+  const scriptSrcs = [];
+  const inlineAnalyticsHints = /* @__PURE__ */ new Set();
   const bodyParts = [];
   const icpParts = [];
   let skipping = false;
@@ -5808,6 +5833,8 @@ function inspectHtmlDocument(html) {
   let capturingJsonLd = false;
   let jsonLdBuf = "";
   let jsonLdOverflow = false;
+  let capturingAnalytics = false;
+  let analyticsBuf = "";
   let activeHeading = null;
   let activeAnchor = null;
   const appendChars = (chars) => {
@@ -5821,6 +5848,8 @@ function inspectHtmlDocument(html) {
         } else {
           jsonLdBuf += chars;
         }
+      } else if (capturingAnalytics && analyticsBuf.length < MAX_INLINE_ANALYTICS_CHARS) {
+        analyticsBuf += chars.slice(0, MAX_INLINE_ANALYTICS_CHARS - analyticsBuf.length);
       }
       return;
     }
@@ -5895,11 +5924,22 @@ function inspectHtmlDocument(html) {
         skipping = true;
         if (tag === "script") {
           scriptCount += 1;
+          const scriptSrc = findAttrValue(token.attrs, "src")?.trim();
+          if (scriptSrc && scriptSrcs.length < MAX_SCRIPT_SRCS) {
+            scriptSrcs.push(scriptSrc.slice(0, 300));
+          }
+          const scriptId = findAttrValue(token.attrs, "id")?.trim().toLowerCase();
+          if (scriptId === "ttzz" && inlineAnalyticsHints.size < MAX_ANALYTICS_HINTS) {
+            inlineAnalyticsHints.add("toutiao_ttzz");
+          }
           const scriptType = findAttrValue(token.attrs, "type")?.split(";")[0]?.trim().toLowerCase();
           if (scriptType === "application/ld+json" && jsonLdScripts.length < 20) {
             capturingJsonLd = true;
             jsonLdBuf = "";
             jsonLdOverflow = false;
+          } else if (!scriptSrc && inlineAnalyticsHints.size < MAX_ANALYTICS_HINTS && (!scriptType || scriptType.includes("javascript") || scriptType === "module")) {
+            capturingAnalytics = true;
+            analyticsBuf = "";
           }
           tokenizer.state = TokenizerMode.SCRIPT_DATA;
         } else if (tag === "style") {
@@ -5925,6 +5965,14 @@ function inspectHtmlDocument(html) {
             capturingJsonLd = false;
             jsonLdBuf = "";
             jsonLdOverflow = false;
+          } else if (capturingAnalytics) {
+            const lower = analyticsBuf.toLowerCase();
+            for (const [needle, hint] of INLINE_ANALYTICS_PATTERNS) {
+              if (inlineAnalyticsHints.size >= MAX_ANALYTICS_HINTS) break;
+              if (lower.includes(needle)) inlineAnalyticsHints.add(hint);
+            }
+            capturingAnalytics = false;
+            analyticsBuf = "";
           }
           skipping = false;
           return;
@@ -5960,6 +6008,8 @@ function inspectHtmlDocument(html) {
     images,
     anchors,
     scriptCount,
+    scriptSrcs,
+    inlineAnalyticsHints: [...inlineAnalyticsHints],
     bodyText,
     icpCompanyName
   };
@@ -5974,6 +6024,36 @@ function getHtmlMetaContent(doc, name) {
     }
   }
   return null;
+}
+function getAllHtmlMetaContents(doc, name, maxItems = 10) {
+  const target = name.toLowerCase();
+  const values = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const meta of doc.metas) {
+    const content = meta.content?.trim();
+    if (!content) continue;
+    if (meta.name?.toLowerCase() === target || meta.property?.toLowerCase() === target) {
+      if (seen.has(content)) continue;
+      seen.add(content);
+      values.push(content);
+      if (values.length >= maxItems) break;
+    }
+  }
+  return values;
+}
+function isChineseHtmlDocument(doc) {
+  const lang = (doc.htmlLang ?? "").trim().toLowerCase();
+  if (lang === "zh" || lang.startsWith("zh-") || lang.startsWith("zh_")) return true;
+  const sample = `${doc.title ?? ""} ${doc.bodyText.slice(0, 4e3)}`;
+  let cjkCount = 0;
+  for (let i = 0; i < sample.length; i += 1) {
+    const code = sample.charCodeAt(i);
+    if (code >= 19968 && code <= 40869) {
+      cjkCount += 1;
+      if (cjkCount >= 10) return true;
+    }
+  }
+  return false;
 }
 function getHtmlCanonicalUrl(doc) {
   for (const link of doc.links) {
@@ -6516,447 +6596,6 @@ function isSourceAccessChallenge(value) {
 
 // ../../apps/web/lib/key-social-hub/geo/website-check/collect.ts
 import { connect as connectTls } from "node:tls";
-var PAGE_TIMEOUT_MS = 8e3;
-var RESOURCE_LIMIT = 5;
-var EXTRA_PAGE_LIMIT = 4;
-var LLMS_LINK_LIMIT = 5;
-var CRAWLER_PROBE_CONCURRENCY = 2;
-var OWN_USER_AGENT = "KeyGEOWebsiteCheck/1.0 (+https://www.keygeo.cn/)";
-var AI_CRAWLER_PROBES = [
-  { agent: "GPTBot", label: "GPTBot\uFF08OpenAI\uFF09", userAgent: "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko); compatible; GPTBot/1.1; +https://openai.com/gptbot" },
-  { agent: "OAI-SearchBot", label: "OAI-SearchBot\uFF08ChatGPT \u641C\u7D22\uFF09", userAgent: "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko); compatible; OAI-SearchBot/1.0; +https://openai.com/searchbot" },
-  { agent: "ClaudeBot", label: "ClaudeBot\uFF08Anthropic\uFF09", userAgent: "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; ClaudeBot/1.0; +claudebot@anthropic.com)" },
-  { agent: "PerplexityBot", label: "PerplexityBot\uFF08Perplexity\uFF09", userAgent: "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; PerplexityBot/1.0; +https://perplexity.ai/perplexitybot)" },
-  { agent: "Bytespider", label: "Bytespider\uFF08\u5B57\u8282\u8DF3\u52A8\uFF09", userAgent: "Mozilla/5.0 (Linux; Android 5.0) AppleWebKit/537.36 (KHTML, like Gecko) Mobile Safari/537.36 (compatible; Bytespider; spider-feedback@bytedance.com)" },
-  { agent: "Baiduspider", label: "Baiduspider\uFF08\u767E\u5EA6\uFF09", userAgent: "Mozilla/5.0 (compatible; Baiduspider/2.0; +http://www.baidu.com/search/spider.html)" }
-];
-var WEBSITE_TARGET_OUTSIDE = "\u5730\u5740\u8DF3\u8F6C\u8D85\u51FA\u6307\u5B9A\u7F51\u7AD9\u8303\u56F4";
-var WEBSITE_TARGET_UNAVAILABLE = "\u6307\u5B9A\u7F51\u7AD9\u672A\u901A\u8FC7\u5B89\u5168\u8BBF\u95EE\u68C0\u67E5";
-var WebsiteTargetScopeError = class extends Error {
-  constructor(reason = WEBSITE_TARGET_OUTSIDE) {
-    super(reason);
-  }
-};
-function fetchProbe(url, options, control) {
-  const fetchImpl = async (input, init) => {
-    await control.assertActive?.();
-    init?.signal?.throwIfAborted();
-    return fetch(input, init);
-  };
-  return safeFetch(url, { ...options, signal: control.signal }, { timeoutMs: PAGE_TIMEOUT_MS, fetchImpl, assertTarget: control.assertTarget });
-}
-async function withProbe(control, work) {
-  if (!control.probeTimeoutMs) return work(control.signal);
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new Error("\u7F51\u7AD9\u5355\u9875\u8BFB\u53D6\u8D85\u65F6")), control.probeTimeoutMs);
-  const signal = control.signal ? AbortSignal.any([control.signal, controller.signal]) : controller.signal;
-  try {
-    return await abortable(() => work(signal), signal);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-async function abortable(work, signal) {
-  signal?.throwIfAborted();
-  if (!signal) return work();
-  let abort = () => {
-  };
-  try {
-    return await Promise.race([work(), new Promise((_, reject) => {
-      abort = () => reject(signal.reason);
-      signal.addEventListener("abort", abort, { once: true });
-      if (signal.aborted) abort();
-    })]);
-  } finally {
-    signal.removeEventListener("abort", abort);
-  }
-}
-function rethrowControl(error, control) {
-  if (!control.probeTimeoutMs) return;
-  control.signal?.throwIfAborted();
-  if (error instanceof WebsiteTargetScopeError || isApiError(error) && [401, 403].includes(error.status)) throw error;
-}
-async function readBoundedBody(response, maxBytes, signal) {
-  const declared = response.headers.get("content-length");
-  if (declared && Number(declared) > maxBytes) throw new Error("RESPONSE_TOO_LARGE");
-  const reader = response.body?.getReader();
-  if (!reader) return "";
-  const chunks = [];
-  let total = 0;
-  try {
-    for (; ; ) {
-      const { done, value } = await abortable(() => reader.read(), signal);
-      if (done) break;
-      if (!value) continue;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel();
-        throw new Error("RESPONSE_TOO_LARGE");
-      }
-      chunks.push(value);
-    }
-  } finally {
-    if (signal?.aborted) void reader.cancel().catch(() => {
-    });
-    reader.releaseLock();
-  }
-  return new TextDecoder().decode(Buffer.concat(chunks));
-}
-async function captureWebsiteCheckPage(url, control = {}, fetcher = fetchProbe, userAgent = OWN_USER_AGENT) {
-  return withProbe(control, async (signal) => {
-    const response = await fetcher(url, {
-      headers: { "User-Agent": userAgent, Accept: "text/html,application/xhtml+xml,application/json,text/plain,application/xml,text/xml,*/*" }
-    }, { ...control, signal });
-    const html = await readBoundedBody(response, MAX_SCAN_HTML_BYTES, control.probeTimeoutMs ? signal : void 0);
-    return describePageResponse(response, html, url);
-  });
-}
-async function capture(url, capturePage, control) {
-  try {
-    return { page: await withProbe(control, () => capturePage(url)), reason: null };
-  } catch (error) {
-    rethrowControl(error, control);
-    return { page: null, reason: error instanceof WebsiteTargetScopeError ? error.message : "\u8BFB\u53D6\u5931\u8D25\u3001\u8D85\u65F6\u6216\u54CD\u5E94\u8D85\u8FC7\u9650\u5236" };
-  }
-}
-function declaredSitemap(robots, fallback) {
-  if (!robots.page || robots.page.status < 200 || robots.page.status >= 300) return fallback;
-  for (const line of robots.page.html.split("\n")) {
-    const colon = line.indexOf(":");
-    if (colon < 0 || line.slice(0, colon).trim().toLowerCase() !== "sitemap") continue;
-    try {
-      const value = new URL(line.slice(colon + 1).trim(), fallback);
-      if (["http:", "https:"].includes(value.protocol)) return value.href;
-    } catch {
-    }
-  }
-  return fallback;
-}
-function sameSite(first, second) {
-  const normalize = (value) => new URL(value).hostname.toLowerCase().replace(/^www\./, "");
-  return normalize(first) === normalize(second);
-}
-function selectExtraPages(homepage) {
-  const candidates = [];
-  for (const match of homepage.html.matchAll(/<a\b[^>]{0,500}href=["']([^"']{1,2000})["'][^>]{0,500}>([\s\S]{0,200}?)<\/a>/gi)) {
-    try {
-      const url = new URL(match[1], homepage.finalUrl);
-      if (!["http:", "https:"].includes(url.protocol) || !sameSite(url.href, homepage.finalUrl)) continue;
-      url.hash = "";
-      const text = `${match[1]} ${match[2].replace(/<[^>]{1,500}>/g, " ")}`;
-      const kind = /关于|about/i.test(text) ? "about" : /联系|contact/i.test(text) ? "contact" : /pricing|price|plans?|报价|价格|套餐|收费/i.test(text) ? "pricing" : /faq|help|常见问题|问答/i.test(text) ? "faq" : /docs?|methodology|guide|方法论|文档/i.test(text) ? "docs" : /compare|vs|对比/i.test(text) ? "compare" : /新闻|资讯|博客|文章|blog|news|article/i.test(text) ? "article" : null;
-      if (!kind || url.href === homepage.finalUrl) continue;
-      const priorityMap = {
-        about: 0,
-        contact: 1,
-        pricing: 2,
-        faq: 3,
-        docs: 4,
-        compare: 5,
-        article: 6
-      };
-      if (!candidates.some((candidate) => candidate.url === url.href)) {
-        candidates.push({ url: url.href, kind, priority: priorityMap[kind] });
-      }
-    } catch {
-    }
-  }
-  const sorted = candidates.sort((a, b) => a.priority - b.priority);
-  const picked = [];
-  const seenKinds = /* @__PURE__ */ new Set();
-  for (const item of sorted) {
-    if (picked.length >= EXTRA_PAGE_LIMIT) break;
-    if (!seenKinds.has(item.kind)) {
-      seenKinds.add(item.kind);
-      picked.push({ url: item.url, kind: item.kind });
-    }
-  }
-  for (const item of sorted) {
-    if (picked.length >= EXTRA_PAGE_LIMIT) break;
-    if (!picked.some((p) => p.url === item.url)) picked.push({ url: item.url, kind: item.kind });
-  }
-  return picked;
-}
-function selectResources(homepage) {
-  const urls = [];
-  const add = (raw) => {
-    if (!raw) return;
-    try {
-      const url = new URL(raw, homepage.finalUrl);
-      if (["http:", "https:"].includes(url.protocol) && !urls.includes(url.href)) urls.push(url.href);
-    } catch {
-    }
-  };
-  for (const match of homepage.html.matchAll(/<script\b[^>]{0,500}src=["']([^"']{1,2000})["'][^>]{0,500}>/gi)) add(match[1]);
-  for (const match of homepage.html.matchAll(/<link\b[^>]{0,500}href=["']([^"']{1,2000})["'][^>]{0,500}>/gi)) {
-    if (/rel=["'][^"']{0,100}stylesheet/i.test(match[0])) add(match[1]);
-  }
-  for (const match of homepage.html.matchAll(/<img\b[^>]{0,500}src=["']([^"']{1,2000})["'][^>]{0,500}>/gi)) add(match[1]);
-  return urls.slice(0, RESOURCE_LIMIT);
-}
-async function probeCrawler(url, probe, capturePage, control) {
-  const base = { agent: probe.agent, label: probe.label };
-  try {
-    const page = await withProbe(control, () => capturePage(url, probe.userAgent));
-    return { ...base, status: page.status, challenge: isSourceAccessChallenge(page.html), textLength: extractBodyText(page.html).trim().length, offsite: false, reason: null };
-  } catch (error) {
-    control.signal?.throwIfAborted();
-    const offsite = error instanceof WebsiteTargetScopeError || isApiError(error) && [400, 403].includes(error.status);
-    return { ...base, status: null, challenge: false, textLength: null, offsite, reason: offsite ? "\u88AB\u8DF3\u8F6C\u5230\u7AD9\u5916\u6216\u4E0D\u5B89\u5168\u5730\u5740" : "\u8BFB\u53D6\u5931\u8D25\u6216\u8D85\u65F6" };
-  }
-}
-async function probeCrawlers(url, capturePage, control) {
-  const results = new Array(AI_CRAWLER_PROBES.length);
-  let next = 0;
-  const worker = async () => {
-    while (next < AI_CRAWLER_PROBES.length) {
-      const index = next++;
-      results[index] = await probeCrawler(url, AI_CRAWLER_PROBES[index], capturePage, control);
-    }
-  };
-  await Promise.all(Array.from({ length: CRAWLER_PROBE_CONCURRENCY }, worker));
-  return results;
-}
-function selectLlmsLinks(llms) {
-  if (!llms.page || llms.page.status < 200 || llms.page.status >= 300 || llms.page.html.trimStart().startsWith("<")) return { total: 0, offsite: 0, urls: [] };
-  const seen = /* @__PURE__ */ new Set();
-  let offsite = 0;
-  for (const match of llms.page.html.matchAll(/\[[^\]\n]{0,200}\]\(\s*<?([^)\s>]{1,2000})>?(?:\s+"[^"\n]{0,200}")?\s*\)/g)) {
-    try {
-      const url = new URL(match[1], llms.page.finalUrl);
-      if (!["http:", "https:"].includes(url.protocol)) continue;
-      url.hash = "";
-      if (seen.has(url.href)) continue;
-      seen.add(url.href);
-      if (!sameSite(url.href, llms.page.finalUrl)) offsite++;
-    } catch {
-    }
-  }
-  const urls = [...seen].filter((url) => sameSite(url, llms.page.finalUrl));
-  return { total: seen.size, offsite, urls: urls.slice(0, LLMS_LINK_LIMIT) };
-}
-async function inspectResource(url, control) {
-  try {
-    let response = await fetchProbe(url, { method: "HEAD", headers: { "User-Agent": OWN_USER_AGENT } }, control);
-    if ([405, 501].includes(response.status)) {
-      await response.body?.cancel();
-      response = await fetchProbe(url, { headers: { "User-Agent": OWN_USER_AGENT, Range: "bytes=0-0" } }, control);
-    }
-    await response.body?.cancel();
-    return { url, status: response.status, reason: null };
-  } catch (error) {
-    rethrowControl(error, control);
-    return { url, status: null, reason: "\u8BFB\u53D6\u5931\u8D25\u6216\u8D85\u65F6" };
-  }
-}
-async function inspectWebsiteCertificate(urlString, { signal, assertActive, assertTarget } = {}) {
-  signal?.throwIfAborted();
-  if (assertTarget) assertTarget(new URL(urlString));
-  const url = await validateUrl(urlString);
-  await assertActive?.();
-  signal?.throwIfAborted();
-  if (url.protocol !== "https:") return { status: "unknown", validTo: null, reason: "\u975E HTTPS \u5730\u5740" };
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (value) => {
-      if (settled) return;
-      settled = true;
-      signal?.removeEventListener("abort", abort);
-      socket.destroy();
-      resolve(value);
-    };
-    const abort = () => finish({ status: "unknown", validTo: null, reason: "\u8BC1\u4E66\u68C0\u67E5\u5DF2\u505C\u6B62" });
-    const socket = connectTls({
-      host: url.hostname,
-      port: Number(url.port || 443),
-      servername: url.hostname,
-      rejectUnauthorized: true,
-      timeout: PAGE_TIMEOUT_MS
-    });
-    signal?.addEventListener("abort", abort, { once: true });
-    socket.once("secureConnect", () => {
-      if (!socket.authorized) return finish({ status: "invalid", validTo: null, reason: "\u8BC1\u4E66\u6821\u9A8C\u672A\u901A\u8FC7" });
-      const certificate = socket.getPeerCertificate();
-      finish({ status: "valid", validTo: typeof certificate.valid_to === "string" ? certificate.valid_to : null, reason: null });
-    });
-    socket.once("timeout", () => finish({ status: "unknown", validTo: null, reason: "\u8BC1\u4E66\u8FDE\u63A5\u8D85\u65F6" }));
-    socket.once("error", (error) => {
-      const code = String(error.code ?? "");
-      const certificateError = /CERT|TLS|SSL|UNABLE_TO|SELF_SIGNED|EXPIRED/i.test(code);
-      finish({ status: certificateError ? "invalid" : "unknown", validTo: null, reason: certificateError ? "\u8BC1\u4E66\u6821\u9A8C\u672A\u901A\u8FC7" : "\u8BC1\u4E66\u8FDE\u63A5\u5931\u8D25" });
-    });
-  });
-}
-async function collectWebsiteCheckSnapshot(requestedUrl, deps = {}) {
-  const { signal, assertActive } = deps;
-  signal?.throwIfAborted();
-  const stopped = (homepage2, certificate2) => ({
-    requestedUrl,
-    homepage: homepage2,
-    robots: homepage2,
-    sitemap: homepage2,
-    llms: homepage2,
-    aiPlugin: homepage2,
-    aiSummary: { page: null, reason: "\u5DF2\u7531 MCP Server Card \u63A2\u6D4B\u66FF\u4EE3" },
-    mcpServerCard: homepage2,
-    extraPages: [],
-    resources: [],
-    certificate: certificate2
-  });
-  try {
-    await (deps.validate ?? validateUrl)(requestedUrl);
-  } catch (error) {
-    if (!deps.assertTarget || !isApiError(error) || ![400, 403].includes(error.status)) throw error;
-    signal?.throwIfAborted();
-    return stopped({ page: null, reason: WEBSITE_TARGET_UNAVAILABLE }, { status: "unknown", validTo: null, reason: WEBSITE_TARGET_UNAVAILABLE });
-  }
-  const checkLease = async () => {
-    await assertActive?.();
-    signal?.throwIfAborted();
-  };
-  await checkLease();
-  const capturePage = deps.capture ?? ((url, userAgent) => captureWebsiteCheckPage(url, deps, fetchProbe, userAgent));
-  const certificate = deps.certificate ?? ((url) => withProbe(deps, (signal2) => inspectWebsiteCertificate(url, { ...deps, signal: signal2 })));
-  const resourceInspector = deps.resource ?? ((url) => withProbe(deps, (signal2) => inspectResource(url, { ...deps, signal: signal2 })));
-  const linkInspector = deps.link ?? resourceInspector;
-  const [homepage, certificateResult] = await Promise.all([
-    capture(requestedUrl, capturePage, deps),
-    withProbe(deps, () => certificate(requestedUrl)).catch((error) => {
-      rethrowControl(error, deps);
-      return { status: "unknown", validTo: null, reason: "\u8BC1\u4E66\u68C0\u67E5\u5931\u8D25" };
-    })
-  ]);
-  await checkLease();
-  if (homepage.reason === WEBSITE_TARGET_OUTSIDE) {
-    return stopped(homepage, certificateResult);
-  }
-  const pending = { page: null, reason: "\u68C0\u67E5\u5C1A\u672A\u5B8C\u6210" };
-  const selectableHome = homepage.page && homepage.page.status >= 200 && homepage.page.status < 300 ? homepage.page : null;
-  const partial = {
-    ...stopped(pending, certificateResult),
-    homepage,
-    extraPages: selectableHome ? selectExtraPages(selectableHome).map((link) => ({ ...pending, kind: link.kind })) : [],
-    resources: selectableHome ? selectResources(selectableHome).map((url) => ({ url, status: null, reason: pending.reason })) : []
-  };
-  deps.onSnapshot?.(partial);
-  const baseUrl = homepage.page?.finalUrl ?? requestedUrl;
-  const origin = new URL(baseUrl).origin;
-  const probeHome = selectableHome && !isSourceAccessChallenge(selectableHome.html) ? selectableHome : null;
-  const [robots, llms, aiPlugin, mcpServerCard, crawlerProbes] = await Promise.all([
-    capture(`${origin}/robots.txt`, capturePage, deps),
-    capture(`${origin}/llms.txt`, capturePage, deps),
-    capture(`${origin}/.well-known/ai-plugin.json`, capturePage, deps),
-    capture(`${origin}/.well-known/mcp/server-card.json`, capturePage, deps),
-    probeHome ? probeCrawlers(probeHome.finalUrl, capturePage, deps) : Promise.resolve(void 0)
-  ]);
-  const aiSummary = { page: null, reason: "\u5DF2\u7531 MCP Server Card \u63A2\u6D4B\u66FF\u4EE3" };
-  await checkLease();
-  deps.onSnapshot?.({ ...partial, robots, llms, aiPlugin, aiSummary, mcpServerCard, ...crawlerProbes ? { crawlerProbes } : {} });
-  const sitemapUrl = declaredSitemap(robots, `${origin}/sitemap.xml`);
-  const extraLinks = homepage.page && homepage.page.status >= 200 && homepage.page.status < 300 ? selectExtraPages(homepage.page) : [];
-  const resourceUrls = homepage.page && homepage.page.status >= 200 && homepage.page.status < 300 ? selectResources(homepage.page) : [];
-  const llmsLinkPlan = selectLlmsLinks(llms);
-  const inspectSafely = (inspector) => (url) => withProbe(deps, () => inspector(url)).catch((error) => {
-    rethrowControl(error, deps);
-    return { url, status: null, reason: "\u8BFB\u53D6\u5931\u8D25\u6216\u8D85\u65F6" };
-  });
-  const [sitemap, extraPages, resources, llmsChecked] = await Promise.all([
-    capture(sitemapUrl, capturePage, deps),
-    Promise.all(extraLinks.map(async (link) => ({ ...await capture(link.url, capturePage, deps), kind: link.kind }))),
-    Promise.all(resourceUrls.map(inspectSafely(resourceInspector))),
-    Promise.all(llmsLinkPlan.urls.map(inspectSafely(linkInspector)))
-  ]);
-  await checkLease();
-  const llmsLinks = llmsLinkPlan.total ? { total: llmsLinkPlan.total, offsite: llmsLinkPlan.offsite, checked: llmsChecked } : void 0;
-  return {
-    requestedUrl,
-    homepage,
-    robots,
-    sitemap,
-    llms,
-    aiPlugin,
-    aiSummary,
-    mcpServerCard,
-    extraPages,
-    resources,
-    certificate: certificateResult,
-    ...crawlerProbes ? { crawlerProbes } : {},
-    ...llmsLinks ? { llmsLinks } : {}
-  };
-}
-
-// ../../apps/web/lib/key-social-hub/geo/website-check/contracts.ts
-var WEBSITE_CHECK_RULES_VERSION = "website-check-v1";
-var WEBSITE_CHECK_TOTAL = 32;
-var WEBSITE_CHECK_GROUPS = [
-  { key: "discovery", title: "\u53EF\u53D1\u73B0\u4E0E\u8BBF\u95EE" },
-  { key: "meta", title: "Meta \u4E0E Schema" },
-  { key: "content", title: "\u5185\u5BB9\u53EF\u8BFB\u4E0E\u53EF\u5F15\u7528" },
-  { key: "trust", title: "\u54C1\u724C\u4E0E\u4FE1\u4EFB" },
-  { key: "resources", title: "\u6E32\u67D3\u3001\u8D44\u6E90\u4E0E\u5B89\u5168\u7EBF\u7D22" },
-  { key: "freshness", title: "\u65B0\u9C9C\u5EA6\u4E0E\u5F52\u56E0" }
-];
-var WEBSITE_CHECK_DEFINITIONS = [
-  { key: "http_status", group: "discovery", title: "\u9996\u9875 HTTP \u53EF\u8FBE\u6027", impact: "\u9996\u9875\u6253\u4E0D\u5F00\uFF0C\u8BBF\u5BA2\u548C\u722C\u866B\u5C31\u770B\u4E0D\u5230\u7F51\u7AD9\u5185\u5BB9\uFF0C\u540E\u9762\u7684\u68C0\u67E5\u4E5F\u4F1A\u53D7\u5F71\u54CD\u3002", recommendation: "\u68C0\u67E5\u7F51\u7AD9\u662F\u5426\u6B63\u5E38\u8FD0\u884C\uFF0C\u4EE5\u53CA\u662F\u5426\u8BEF\u62E6\u4E86\u516C\u5F00\u8BBF\u95EE\uFF0C\u8BA9\u9996\u9875\u80FD\u591F\u6B63\u5E38\u6253\u5F00\u3002" },
-  { key: "final_url", group: "discovery", title: "\u6700\u7EC8 URL \u4E0E\u91CD\u5B9A\u5411", impact: "\u7F51\u5740\u8DF3\u8F6C\u5230\u6B63\u786E\u7684\u5B98\u7F51\u9875\u9762\uFF0C\u8BBF\u5BA2\u548C\u722C\u866B\u624D\u5BB9\u6613\u627E\u5230\u9700\u8981\u7684\u5185\u5BB9\u3002", recommendation: "\u8BA9\u65E7\u7F51\u5740\u548C\u5176\u4ED6\u5165\u53E3\u81EA\u52A8\u8DF3\u8F6C\u5230\u6B63\u5F0F\u5B98\u7F51\u5730\u5740\u3002" },
-  { key: "https", group: "discovery", title: "HTTPS \u542F\u7528", impact: "HTTPS \u53EF\u4EE5\u4FDD\u62A4\u8BBF\u5BA2\u4E0E\u7F51\u7AD9\u4E4B\u95F4\u4F20\u8F93\u7684\u4FE1\u606F\u3002", recommendation: "\u4E3A\u6B63\u5F0F\u5B98\u7F51\u542F\u7528 HTTPS\uFF0C\u5E76\u628A HTTP \u5730\u5740\u81EA\u52A8\u8DF3\u8F6C\u8FC7\u53BB\u3002" },
-  { key: "robots_read", group: "discovery", title: "robots.txt \u53EF\u8BFB\u53D6", impact: "robots.txt \u7528\u6765\u544A\u8BC9\u722C\u866B\uFF0C\u7F51\u7AD9\u54EA\u4E9B\u5730\u65B9\u5141\u8BB8\u8BBF\u95EE\u3001\u54EA\u4E9B\u5730\u65B9\u4E0D\u5141\u8BB8\u3002", recommendation: "\u6309\u81EA\u5DF1\u7684\u5F00\u653E\u653F\u7B56\u8BBE\u7F6E robots.txt\uFF0C\u5E76\u68C0\u67E5\u5185\u5BB9\u662F\u5426\u6B63\u786E\uFF1B\u6CA1\u6709\u8FD9\u4E2A\u6587\u4EF6\u4E0D\u4E00\u5B9A\u662F\u95EE\u9898\u3002" },
-  { key: "ai_crawlers", group: "discovery", title: "AI \u722C\u866B\u89C4\u5219\u4E0E\u5B9E\u9645\u8BBF\u95EE", impact: "\u7F51\u7AD9\u660E\u786E\u7981\u6B62\u67D0\u7C7B AI \u722C\u866B\uFF0C\u6216\u9632\u706B\u5899\u3001CDN \u6309\u8EAB\u4EFD\u628A AI \u722C\u866B\u6321\u5728\u95E8\u5916\uFF0C\u5B83\u5C31\u8BFB\u4E0D\u5230\u516C\u5F00\u5185\u5BB9\uFF1B\u540E\u4E00\u79CD\u60C5\u51B5\u7528\u6D4F\u89C8\u5668\u770B\u4E00\u5207\u6B63\u5E38\uFF0C\u5F88\u96BE\u5BDF\u89C9\u3002", recommendation: "\u5148\u5206\u6E05\u54EA\u4E9B\u89C4\u5219\u7528\u4E8E\u641C\u7D22\u3001\u7528\u6237\u8BBF\u95EE\u6216\u6A21\u578B\u8BAD\u7EC3\uFF0C\u518D\u5F00\u653E\u786E\u5B9E\u9700\u8981\u5F00\u653E\u7684\u90E8\u5206\uFF1B\u5B9E\u9645\u8BBF\u95EE\u88AB\u62E6\u65F6\uFF0C\u68C0\u67E5\u9632\u706B\u5899\u6216 CDN \u7684\u673A\u5668\u4EBA\u62E6\u622A\u8BBE\u7F6E\u3002\u672C\u9879\u6309\u4E3B\u6D41 AI \u722C\u866B\u7684\u8EAB\u4EFD\u6807\u8BC6\u6A21\u62DF\u8BBF\u95EE\u9996\u9875\uFF0C\u90E8\u5206\u9632\u706B\u5899\u8FD8\u4F1A\u6838\u9A8C\u6765\u6E90 IP\uFF0C\u771F\u5B9E\u722C\u866B\u7684\u7ED3\u679C\u53EF\u80FD\u4E0D\u540C\u3002" },
-  { key: "sitemap", group: "discovery", title: "sitemap \u4E0E\u9996\u9875\u6536\u5F55", impact: "\u7AD9\u70B9\u5730\u56FE\u50CF\u4E00\u4EFD\u9875\u9762\u76EE\u5F55\uFF0C\u80FD\u5E2E\u52A9\u722C\u866B\u627E\u5230\u7F51\u7AD9\u5185\u5BB9\u3002", recommendation: "\u63D0\u4F9B\u80FD\u591F\u6B63\u5E38\u8BFB\u53D6\u7684\u7AD9\u70B9\u5730\u56FE\uFF0C\u5E76\u786E\u8BA4\u5176\u4E2D\u5305\u542B\u6B63\u5F0F\u9996\u9875\u5730\u5740\u3002" },
-  { key: "llms", group: "discovery", title: "llms.txt", impact: "llms.txt \u662F\u4E00\u79CD\u8F83\u65B0\u7684\u5185\u5BB9\u76EE\u5F55\u683C\u5F0F\uFF0C\u6CA1\u6709\u5B83\u4E5F\u4E0D\u4EE3\u8868 AI \u65E0\u6CD5\u8BFB\u53D6\u6216\u6536\u5F55\u7F51\u7AD9\u3002", recommendation: "\u6709\u7CBE\u529B\u957F\u671F\u7EF4\u62A4\u65F6\uFF0C\u53EF\u4EE5\u6574\u7406\u6838\u5FC3\u9875\u9762\u94FE\u63A5\u548C\u7B80\u77ED\u4ECB\u7ECD\uFF0C\u5E76\u4FDD\u8BC1\u5176\u4E2D\u7684\u94FE\u63A5\u90FD\u80FD\u6253\u5F00\uFF1B\u8FD9\u9879\u4E0D\u662F\u5FC5\u6539\u9879\uFF0C\u4F46\u5DF2\u7ECF\u63D0\u4F9B\u7684\u8BDD\uFF0C\u6B7B\u94FE\u4F1A\u628A AI \u5F15\u5411\u6253\u4E0D\u5F00\u7684\u9875\u9762\u3002" },
-  { key: "ai_discovery", group: "discovery", title: "AI \u53D1\u73B0\u7AEF\u70B9", impact: "\u8FD9\u7C7B\u6587\u4EF6\u7528\u6765\u4ECB\u7ECD\u7F51\u7AD9\u63D0\u4F9B\u7ED9 AI \u7684\u80FD\u529B\uFF0C\u6CA1\u6709\u5B83\u4E5F\u4E0D\u5F71\u54CD\u666E\u901A\u7F51\u9875\u7684\u8BFB\u53D6\u3002", recommendation: "\u53EA\u6709\u7F51\u7AD9\u786E\u5B9E\u63D0\u4F9B\u76F8\u5173\u80FD\u529B\u3001\u4E5F\u6709\u4EBA\u7EF4\u62A4\u65F6\u518D\u6DFB\u52A0\uFF1B\u8FD9\u9879\u4E0D\u662F\u5FC5\u6539\u9879\u3002" },
-  { key: "title", group: "meta", title: "\u9875\u9762 title", impact: "\u9875\u9762\u6807\u9898\u80FD\u8BA9\u8BFB\u8005\u548C\u722C\u866B\u5FEB\u901F\u77E5\u9053\uFF0C\u8FD9\u4E2A\u9875\u9762\u4E3B\u8981\u8BB2\u4EC0\u4E48\u3002", recommendation: "\u7ED9\u9996\u9875\u5199\u4E00\u4E2A\u7B80\u77ED\u51C6\u786E\u7684\u6807\u9898\uFF0C\u8BF4\u660E\u6838\u5FC3\u4E1A\u52A1\uFF0C\u5E76\u4E0E\u5176\u4ED6\u9875\u9762\u533A\u5206\u5F00\u3002" },
-  { key: "description", group: "meta", title: "Meta description", impact: "\u9875\u9762\u6458\u8981\u80FD\u5E2E\u52A9\u8BFB\u8005\u548C\u7A0B\u5E8F\u5FEB\u901F\u4E86\u89E3\u9996\u9875\u5185\u5BB9\u3002", recommendation: "\u8865\u5145\u4E00\u6BB5\u7B80\u77ED\u4ECB\u7ECD\uFF0C\u5185\u5BB9\u8981\u4E0E\u9996\u9875\u5B9E\u9645\u5C55\u793A\u7684\u4FE1\u606F\u4E00\u81F4\u3002" },
-  { key: "canonical", group: "meta", title: "Canonical \u89C4\u8303\u5730\u5740", impact: "\u540C\u4E00\u5185\u5BB9\u6709\u591A\u4E2A\u7F51\u5740\u65F6\uFF0C\u9700\u8981\u8BF4\u660E\u4EE5\u54EA\u4E2A\u4E3A\u51C6\uFF0C\u907F\u514D\u8BA9\u4EBA\u548C\u7A0B\u5E8F\u6DF7\u6DC6\u3002", recommendation: "\u5982\u9700\u8BBE\u7F6E\u9996\u9009\u7F51\u5740\uFF0C\u8BF7\u6307\u5411\u6709\u5B9E\u9645\u5185\u5BB9\u7684\u6B63\u5F0F\u9875\u9762\uFF1B\u6CA1\u6709\u591A\u4E2A\u7248\u672C\u65F6\uFF0C\u6309\u7F51\u7AD9\u5B9E\u9645\u60C5\u51B5\u8BBE\u7F6E\u3002" },
-  { key: "indexing", group: "meta", title: "\u9875\u9762\u7D22\u5F15\u6307\u4EE4", impact: "\u9875\u9762\u5982\u679C\u8BBE\u7F6E\u4E86 noindex\uFF0C\u9075\u5B88\u8FD9\u6761\u89C4\u5219\u7684\u641C\u7D22\u5F15\u64CE\u5C31\u4E0D\u4F1A\u628A\u5B83\u6536\u5F55\u8FDB\u641C\u7D22\u7ED3\u679C\u3002", recommendation: "\u5148\u786E\u8BA4\u9996\u9875\u662F\u5426\u5E0C\u671B\u51FA\u73B0\u5728\u641C\u7D22\u7ED3\u679C\u4E2D\uFF0C\u518D\u51B3\u5B9A\u662F\u5426\u4FDD\u7559 noindex\u3002" },
-  { key: "open_graph", group: "meta", title: "Open Graph", impact: "\u522B\u4EBA\u5206\u4EAB\u7F51\u7AD9\u94FE\u63A5\u65F6\uFF0C\u8FD9\u4E9B\u4FE1\u606F\u4F1A\u5F71\u54CD\u9884\u89C8\u91CC\u663E\u793A\u7684\u6807\u9898\u548C\u7B80\u4ECB\u3002", recommendation: "\u8865\u9F50\u5206\u4EAB\u9884\u89C8\u7684\u6807\u9898\u548C\u7B80\u4ECB\uFF0C\u5E76\u6309\u9700\u8981\u8BBE\u7F6E\u56FE\u7247\u548C\u7F51\u5740\uFF0C\u5185\u5BB9\u8981\u4E0E\u9875\u9762\u4E00\u81F4\u3002" },
-  { key: "language", group: "meta", title: "\u8BED\u8A00\u4E0E\u591A\u8BED\u8A00\u58F0\u660E", impact: "\u6807\u6E05\u9875\u9762\u8BED\u8A00\uFF0C\u53EF\u4EE5\u5E2E\u52A9\u6D4F\u89C8\u5668\u548C\u641C\u7D22\u5F15\u64CE\u7406\u89E3\u5185\u5BB9\uFF1B\u591A\u8BED\u8A00\u7F51\u7AD9\u8FD8\u9700\u8981\u8BF4\u660E\u5404\u7248\u672C\u4E4B\u95F4\u7684\u5173\u7CFB\u3002", recommendation: "\u8BBE\u7F6E\u6B63\u786E\u7684\u9875\u9762\u8BED\u8A00\uFF1B\u53EA\u6709\u786E\u5B9E\u5B58\u5728\u5176\u4ED6\u8BED\u8A00\u7248\u672C\u65F6\uFF0C\u518D\u6DFB\u52A0\u5BF9\u5E94\u5173\u7CFB\u3002" },
-  { key: "json_ld", group: "meta", title: "JSON-LD \u4E0E Schema \u7C7B\u578B", impact: "\u628A\u7F51\u7AD9\u548C\u4F01\u4E1A\u8D44\u6599\u5199\u6210\u7A0B\u5E8F\u80FD\u8BFB\u61C2\u7684\u683C\u5F0F\uFF0C\u53EF\u4EE5\u5E2E\u52A9\u7A0B\u5E8F\u5F04\u6E05\u7F51\u7AD9\u7531\u8C01\u8FD0\u8425\u3001\u9875\u9762\u4ECB\u7ECD\u4EC0\u4E48\u3002", recommendation: "\u8BF7\u7F51\u7AD9\u7EF4\u62A4\u4EBA\u5458\u628A\u9875\u9762\u4E0A\u5DF2\u6709\u7684\u4FE1\u606F\u6574\u7406\u6210\u7A0B\u5E8F\u80FD\u8BC6\u522B\u7684\u683C\u5F0F\uFF0C\u4E0D\u8981\u7F16\u9020\u8D44\u8D28\u3001\u8BC4\u4EF7\u6216\u4F01\u4E1A\u8D44\u6599\u3002" },
-  { key: "body_text", group: "content", title: "\u521D\u59CB HTML \u6B63\u6587", impact: "\u6709\u4E9B\u722C\u866B\u4E0D\u4F1A\u8FD0\u884C\u7F51\u9875\u811A\u672C\uFF0C\u53EA\u80FD\u770B\u5230\u7F51\u7AD9\u6700\u5148\u8FD4\u56DE\u7684\u5185\u5BB9\u3002", recommendation: "\u8BA9\u7F51\u7AD9\u6700\u5148\u8FD4\u56DE\u7684\u9875\u9762\u4E2D\uFF0C\u5C31\u5305\u542B\u54C1\u724C\u4ECB\u7ECD\u3001\u6838\u5FC3\u4EA7\u54C1\u548C\u9002\u7528\u4EBA\u7FA4\u3002" },
-  { key: "h1", group: "content", title: "H1 \u4E3B\u6807\u9898", impact: "\u6E05\u6670\u7684\u4E3B\u6807\u9898\u80FD\u8BA9\u8BFB\u8005\u548C\u722C\u866B\u8FC5\u901F\u77E5\u9053\u9996\u9875\u7684\u91CD\u70B9\u3002", recommendation: "\u7ED9\u9996\u9875\u8BBE\u7F6E\u4E00\u4E2A\u80FD\u8BF4\u660E\u6838\u5FC3\u4E1A\u52A1\u7684\u4E3B\u6807\u9898\u3002" },
-  { key: "heading_hierarchy", group: "content", title: "\u6807\u9898\u5C42\u7EA7", impact: "\u6807\u9898\u5C42\u6B21\u6E05\u695A\uFF0C\u8BFB\u8005\u548C\u722C\u866B\u5C31\u66F4\u5BB9\u6613\u770B\u61C2\u5404\u90E8\u5206\u5185\u5BB9\u7684\u5173\u7CFB\u3002", recommendation: "\u6309\u5185\u5BB9\u5173\u7CFB\u5B89\u6392\u4E3B\u6807\u9898\u3001\u5C0F\u6807\u9898\u548C\u66F4\u4E0B\u4E00\u7EA7\u6807\u9898\uFF0C\u4E0D\u8981\u53EA\u4E3A\u4E86\u5B57\u53F7\u597D\u770B\u800C\u8DF3\u7EA7\u3002" },
-  { key: "qa_structure", group: "content", title: "\u95EE\u7B54\u4E0E\u5217\u8868\u7ED3\u6784", impact: "\u95EE\u7B54\u3001\u5217\u8868\u548C\u6E05\u695A\u7684\u5C0F\u8282\uFF0C\u80FD\u8BA9\u4EBA\u66F4\u5FEB\u627E\u5230\u9700\u8981\u7684\u4FE1\u606F\u3002", recommendation: "\u628A\u9002\u5408\u7684\u5185\u5BB9\u6574\u7406\u6210\u5E38\u89C1\u95EE\u9898\u3001\u8981\u70B9\u5217\u8868\u6216\u72EC\u7ACB\u5C0F\u8282\uFF0C\u4E0D\u8981\u4E3A\u4E86\u5F62\u5F0F\u786C\u51D1\u95EE\u7B54\u3002" },
-  { key: "facts", group: "content", title: "\u5177\u4F53\u4E8B\u5B9E\u4E0E\u6570\u636E", impact: "\u5177\u4F53\u3001\u80FD\u6838\u5B9E\u7684\u4FE1\u606F\uFF0C\u6BD4\u7B3C\u7EDF\u7684\u5BA3\u4F20\u66F4\u5BB9\u6613\u8BA9\u4EBA\u7406\u89E3\u548C\u5F15\u7528\u3002", recommendation: "\u8865\u5145\u771F\u5B9E\u7684\u53C2\u6570\u3001\u65E5\u671F\u3001\u6807\u51C6\u3001\u4EF7\u683C\u7B49\u4FE1\u606F\uFF0C\u4E0D\u8981\u7F16\u9020\u6570\u636E\u3002" },
-  { key: "source_links", group: "content", title: "\u5916\u90E8\u6765\u6E90\u4E0E\u5F15\u7528\u94FE\u63A5", impact: "\u91CD\u8981\u8BF4\u6CD5\u9644\u4E0A\u6765\u6E90\uFF0C\u8BFB\u8005\u5C31\u80FD\u7EE7\u7EED\u67E5\u8BC1\u3002", recommendation: "\u4E3A\u5173\u952E\u4E8B\u5B9E\u9644\u4E0A\u76F8\u5173\u3001\u771F\u5B9E\u4E14\u80FD\u591F\u6253\u5F00\u7684\u6765\u6E90\u94FE\u63A5\u3002" },
-  { key: "brand_consistency", group: "trust", title: "\u54C1\u724C\u540D\u79F0\u4E00\u81F4\u6027", impact: "\u7F51\u7AD9\u4E0D\u540C\u4F4D\u7F6E\u7684\u54C1\u724C\u540D\u79F0\u4E0D\u4E00\u81F4\uFF0C\u53EF\u80FD\u8BA9\u8BFB\u8005\u548C\u7A0B\u5E8F\u8BEF\u4EE5\u4E3A\u662F\u4E0D\u540C\u54C1\u724C\u3002", recommendation: "\u6838\u5BF9\u5206\u4EAB\u4FE1\u606F\u548C\u4F01\u4E1A\u8D44\u6599\u4E2D\u7684\u54C1\u724C\u540D\u79F0\uFF1B\u786E\u5C5E\u540C\u4E00\u54C1\u724C\u65F6\uFF0C\u5C3D\u91CF\u4FDD\u6301\u4E00\u81F4\u3002" },
-  { key: "organization", group: "trust", title: "Organization \u4E3B\u4F53\u4FE1\u606F", impact: "\u4F01\u4E1A\u6216\u54C1\u724C\u8D44\u6599\u80FD\u5E2E\u52A9\u8BBF\u5BA2\u548C\u7A0B\u5E8F\u4E86\u89E3\uFF0C\u8FD9\u4E2A\u7F51\u7AD9\u7531\u8C01\u8FD0\u8425\uFF0C\u5E76\u901A\u8FC7 sameAs \u5173\u8054\u5168\u7F51\u540C\u4E00\u4E3B\u4F53\u3002", recommendation: "\u8BF7\u7F51\u7AD9\u7EF4\u62A4\u4EBA\u5458\u8865\u9F50\u4F9B\u7A0B\u5E8F\u8BFB\u53D6\u7684 Organization \u4F01\u4E1A\u540D\u79F0\u4E0E sameAs \u5916\u90E8\u5B98\u65B9\u4E3B\u4F53\u94FE\u63A5\uFF08\u5982\u767E\u79D1\u3001\u77E5\u4E4E\u3001\u516C\u4F17\u53F7\u3001GitHub \u7B49\uFF09\uFF0C\u5185\u5BB9\u8981\u771F\u5B9E\u3002" },
-  { key: "about_contact", group: "trust", title: "\u5173\u4E8E\u6211\u4EEC\u4E0E\u8054\u7CFB\u65B9\u5F0F", impact: "\u6E05\u695A\u7684\u4E3B\u4F53\u4ECB\u7ECD\u548C\u8054\u7CFB\u65B9\u5F0F\uFF0C\u80FD\u8BA9\u8BBF\u5BA2\u6838\u5B9E\u7F51\u7AD9\u5F52\u5C5E\uFF0C\u4E5F\u65B9\u4FBF\u8054\u7CFB\u3002", recommendation: "\u63D0\u4F9B\u771F\u5B9E\u7684\u201C\u5173\u4E8E\u6211\u4EEC\u201D\u3001\u8054\u7CFB\u65B9\u5F0F\u6216\u4F01\u4E1A\u4ECB\u7ECD\u5165\u53E3\u3002" },
-  { key: "certificate", group: "trust", title: "HTTPS \u8BC1\u4E66", impact: "HTTPS \u8BC1\u4E66\u6709\u95EE\u9898\uFF0C\u53EF\u80FD\u5BFC\u81F4\u6D4F\u89C8\u5668\u63D0\u793A\u98CE\u9669\u6216\u65E0\u6CD5\u5EFA\u7ACB\u52A0\u5BC6\u8FDE\u63A5\u3002", recommendation: "\u68C0\u67E5\u8BC1\u4E66\u662F\u5426\u8FC7\u671F\u3001\u662F\u5426\u5339\u914D\u57DF\u540D\uFF0C\u4EE5\u53CA\u662F\u5426\u914D\u7F6E\u5B8C\u6574\uFF1B\u672C\u9879\u53EA\u53CD\u6620\u8FD9\u6B21\u8FDE\u63A5\u7684\u68C0\u67E5\u7ED3\u679C\u3002" },
-  { key: "js_dependency", group: "resources", title: "JS \u6E32\u67D3\u4F9D\u8D56", impact: "\u5982\u679C\u4E3B\u8981\u5185\u5BB9\u5FC5\u987B\u7B49\u6D4F\u89C8\u5668\u8FD0\u884C\u811A\u672C\u540E\u624D\u51FA\u73B0\uFF0C\u90E8\u5206\u722C\u866B\u53EF\u80FD\u53EA\u80FD\u770B\u5230\u7A7A\u9875\u9762\u3002", recommendation: "\u8BA9\u7F51\u7AD9\u76F4\u63A5\u8FD4\u56DE\u4E3B\u8981\u5185\u5BB9\uFF1B\u9700\u8981\u8DF3\u8F6C\u65F6\uFF0C\u4F18\u5148\u7531\u670D\u52A1\u5668\u5B8C\u6210\u8DF3\u8F6C\u3002" },
-  { key: "cdn_resources", group: "resources", title: "CDN \u4E0E\u5173\u952E\u8D44\u6E90\u62BD\u6837", impact: "\u811A\u672C\u3001\u6837\u5F0F\u6216\u56FE\u7247\u6253\u4E0D\u5F00\uFF0C\u9875\u9762\u5C31\u53EF\u80FD\u663E\u793A\u4E0D\u5B8C\u6574\u6216\u65E0\u6CD5\u6B63\u5E38\u4F7F\u7528\u3002", recommendation: "\u68C0\u67E5\u672C\u6B21\u8BFB\u53D6\u5931\u8D25\u7684\u6587\u4EF6\u53CA\u5176\u516C\u5F00\u8BBF\u95EE\u8BBE\u7F6E\uFF1B\u8FD9\u6B21\u62BD\u67E5\u4E0D\u80FD\u4EE3\u8868\u6240\u6709\u6587\u4EF6\u548C CDN \u8282\u70B9\u3002" },
-  { key: "image_alt", group: "resources", title: "\u56FE\u7247\u66FF\u4EE3\u6587\u672C", impact: "\u56FE\u7247\u7684\u6587\u5B57\u8BF4\u660E\u80FD\u5E2E\u52A9\u770B\u4E0D\u5230\u56FE\u7247\u7684\u4EBA\u548C\u7A0B\u5E8F\u7406\u89E3\u56FE\u7247\u5185\u5BB9\u3002", recommendation: "\u7ED9\u6709\u5B9E\u9645\u4FE1\u606F\u7684\u56FE\u7247\u8865\u5145\u51C6\u786E\u8BF4\u660E\uFF1B\u7EAF\u88C5\u9970\u56FE\u7247\u53EF\u4EE5\u4FDD\u7559\u7A7A\u8BF4\u660E\u3002" },
-  { key: "injection_clues", group: "resources", title: "\u53EF\u7591\u63D0\u793A\u6CE8\u5165\u6587\u672C\u7EBF\u7D22", impact: "\u7F51\u9875\u91CC\u5982\u679C\u6DF7\u5165\u201C\u5FFD\u7565\u4E4B\u524D\u6307\u4EE4\u201D\u7B49\u6587\u5B57\uFF0C\u81EA\u52A8\u8BFB\u53D6\u9875\u9762\u7684 AI \u53EF\u80FD\u8BEF\u628A\u5B83\u5F53\u4F5C\u8981\u6267\u884C\u7684\u547D\u4EE4\u3002", recommendation: "\u4EBA\u5DE5\u6838\u5BF9\u8FD9\u4E9B\u6587\u5B57\u662F\u5426\u5C5E\u4E8E\u6B63\u5E38\u4E1A\u52A1\u5185\u5BB9\uFF1B\u8FD9\u9879\u53EA\u68C0\u67E5\u90E8\u5206\u53EF\u7591\u7EBF\u7D22\uFF0C\u4E0D\u662F\u5B8C\u6574\u7684\u5B89\u5168\u8BC4\u4F30\u3002" },
-  { key: "author", group: "freshness", title: "\u4F5C\u8005\u4FE1\u606F", impact: "\u6807\u660E\u4F5C\u8005\u6216\u53D1\u5E03\u65B9\uFF0C\u80FD\u8BA9\u8BFB\u8005\u77E5\u9053\u5185\u5BB9\u6765\u81EA\u8C01\u3002", recommendation: "\u5728\u9002\u5408\u7684\u6587\u7AE0\u6216\u5185\u5BB9\u9875\uFF0C\u5C55\u793A\u771F\u5B9E\u4F5C\u8005\u6216\u53D1\u5E03\u5355\u4F4D\u3002" },
-  { key: "published_date", group: "freshness", title: "\u53D1\u5E03\u65E5\u671F", impact: "\u53D1\u5E03\u65E5\u671F\u80FD\u5E2E\u52A9\u8BFB\u8005\u5224\u65AD\uFF0C\u5185\u5BB9\u662F\u5728\u4EC0\u4E48\u65F6\u95F4\u80CC\u666F\u4E0B\u5199\u7684\u3002", recommendation: "\u4E3A\u6587\u7AE0\u548C\u6301\u7EED\u53D1\u5E03\u7684\u5185\u5BB9\u6807\u660E\u771F\u5B9E\u53D1\u5E03\u65E5\u671F\u3002" },
-  { key: "modified_date", group: "freshness", title: "\u4FEE\u6539\u65E5\u671F", impact: "\u4FEE\u6539\u65E5\u671F\u80FD\u5E2E\u52A9\u8BFB\u8005\u4E86\u89E3\uFF0C\u5185\u5BB9\u6700\u8FD1\u662F\u5426\u5F97\u5230\u7EF4\u62A4\u3002", recommendation: "\u5185\u5BB9\u786E\u5B9E\u66F4\u65B0\u540E\uFF0C\u518D\u540C\u6B65\u4FEE\u6539\u65E5\u671F\uFF0C\u4E0D\u8981\u53EA\u6539\u65E5\u671F\u6765\u663E\u5F97\u66F4\u65B0\u3002" }
-];
-function emptyWebsiteCheckCounts() {
-  return { pass: 0, issue: 0, info: 0, unknown: 0, not_applicable: 0 };
-}
-function countWebsiteCheckStatuses(checks) {
-  const counts = emptyWebsiteCheckCounts();
-  for (const check of checks) counts[check.status] += 1;
-  return counts;
-}
-function buildWebsiteCheckReport(input) {
-  if (input.checks.length !== WEBSITE_CHECK_TOTAL) throw new Error("WEBSITE_CHECK_ITEM_COUNT");
-  const keys = new Set(input.checks.map((check) => check.key));
-  if (keys.size !== WEBSITE_CHECK_TOTAL || WEBSITE_CHECK_DEFINITIONS.some((definition) => !keys.has(definition.key))) {
-    throw new Error("WEBSITE_CHECK_ITEM_REGISTRY");
-  }
-  return {
-    ...input,
-    rulesVersion: WEBSITE_CHECK_RULES_VERSION,
-    total: WEBSITE_CHECK_TOTAL,
-    scope: "\u9996\u9875\u3001robots.txt\u3001sitemap.xml\u3001llms.txt\u3001AI \u53D1\u73B0\u7AEF\u70B9\uFF0C\u4EE5\u53CA\u6700\u591A 4 \u4E2A\u540C\u7AD9\u9875\u9762\uFF08\u4F18\u5148\u8986\u76D6\u5173\u4E8E\u3001\u8054\u7CFB\u3001\u5B9A\u4EF7\u3001FAQ\u3001\u6587\u6863\u4E0E\u5BF9\u6BD4\u9875\uFF09\u548C 5 \u4E2A\u5173\u952E\u8D44\u6E90\u62BD\u6837\uFF1B\u53E6\u4EE5 6 \u4E2A\u4E3B\u6D41 AI \u722C\u866B\u8EAB\u4EFD\u8BBF\u95EE\u9996\u9875\uFF0C\u5E76\u62BD\u67E5 llms.txt \u4E2D\u6700\u591A 5 \u6761\u7AD9\u5185\u94FE\u63A5",
-    counts: countWebsiteCheckStatuses(input.checks),
-    groups: WEBSITE_CHECK_GROUPS.map((group) => ({
-      ...group,
-      total: input.checks.filter((check) => check.group === group.key).length,
-      counts: countWebsiteCheckStatuses(input.checks.filter((check) => check.group === group.key))
-    }))
-  };
-}
 
 // ../../node_modules/fast-xml-parser/src/util.js
 var nameStartChar = ":A-Za-z_\\u00C0-\\u00D6\\u00D8-\\u00F6\\u00F8-\\u02FF\\u0370-\\u037D\\u037F-\\u1FFF\\u200C-\\u200D\\u2070-\\u218F\\u2C00-\\u2FEF\\u3001-\\uD7FF\\uF900-\\uFDCF\\uFDF0-\\uFFFD";
@@ -12256,6 +11895,1186 @@ function runAuxiliaryCrawlabilityChecks(input) {
   return checks;
 }
 
+// ../../apps/web/lib/key-social-hub/geo/website-check/supplemental.ts
+var BAIDU_VERIFY_CODE_RE = /^[a-zA-Z0-9_-]{4,64}$/;
+var BAIDU_TITLE_MAX_CHARS = 32;
+var GLOBAL_TITLE_MAX_CHARS = 60;
+var SKIP_STATIC_ASSET_RE = /\.(?:png|jpe?g|gif|webp|svg|ico|css|js|mjs|map|woff2?|ttf|pdf|zip|tar|gz|mp4|mp3|xml|json|txt)$/i;
+var CONTENT_PATH_RE = /\/(?:blog|news|articles?|posts?|guides?|geo-guide|docs?|wiki|knowledge|cases?|customers?|stories|resources?|faq|faqs|help|research|reports?|insights?|academy|learn|glossary|compare|vs|columns?|zhuanlan|wenzhang|anli|zixun|baike)(?:\/|$)/i;
+var SITEMAP_INDEX_RE = /<sitemapindex\b/i;
+var SITEMAP_LOC_RE2 = /<loc>\s{0,20}([^<\s]{1,300})\s{0,20}<\/loc>/gi;
+var URL_BLOCK_RE = /<url>([\s\S]{1,4000}?)<\/url>/gi;
+var LASTMOD_RE = /<lastmod>\s{0,20}(\d{4}-\d{2}-\d{2})/i;
+var DATE_VALUE_RE = /^(?:19|20)\d{2}[-/.]\d{1,2}[-/.]\d{1,2}/;
+var VERIFIABLE_EVIDENCE_RE = /(?:样本量|实测\s{0,6}\d{1,6}|抽样\s{0,6}\d{1,6}|测试了\s{0,6}\d{1,6}|客户案例|案例研究|真实案例|第三方测评|独立测评|数据来源|引用来源|出处|行业基准|对比测试|检测报告编号|白皮书|case study|benchmark|sample size)/gi;
+function classifyTlsKeyType(input) {
+  if (input.asn1Curve || input.nistCurve) return "ecdsa";
+  if (input.modulus) return "rsa";
+  const cipher = (input.cipherName ?? "").toUpperCase();
+  if (cipher.includes("ECDSA")) return "ecdsa";
+  if (cipher.includes("_RSA_") || cipher.startsWith("RSA")) return "rsa";
+  if (typeof input.bits === "number" && input.bits >= 1024) return "rsa";
+  if (typeof input.bits === "number" && input.bits > 0 && input.bits <= 521) return "ecdsa";
+  return "unknown";
+}
+function extractBaiduVerifyCodes(doc) {
+  return getAllHtmlMetaContents(doc, "baidu-site-verification", 10);
+}
+function countVerifiableEvidenceSignals(bodyText) {
+  const sample = bodyText.slice(0, 6e4);
+  const matches = sample.match(VERIFIABLE_EVIDENCE_RE);
+  if (!matches) return 0;
+  return new Set(matches.map((item) => item.trim().toLowerCase())).size;
+}
+function ev(label, value, url) {
+  const text = String(value ?? "").replace(/\s{1,100}/g, " ").trim();
+  if (!text) return [];
+  return [{ label, value: text.slice(0, 320), ...url ? { url } : {} }];
+}
+function extractMeaningfulTerms(text) {
+  const cleaned = text.replace(/[｜|—–\-·•,，。！？!?：:()（）【】[\]/\\]/g, " ").toLowerCase();
+  const terms = /* @__PURE__ */ new Set();
+  for (const m of cleaned.matchAll(/[a-z0-9]{2,32}/g)) {
+    const token = m[0];
+    if (!["www", "com", "cn", "http", "https", "the", "and", "for"].includes(token)) {
+      terms.add(token);
+    }
+  }
+  for (const m of cleaned.matchAll(/[\u4e00-\u9fa5]{2,20}/g)) {
+    const seg = m[0];
+    terms.add(seg);
+    if (seg.length >= 4) {
+      for (let i = 0; i <= seg.length - 2 && i < 12; i += 2) {
+        terms.add(seg.slice(i, i + 2));
+      }
+    }
+  }
+  return [...terms];
+}
+function splitMetaKeywords(raw) {
+  return raw.split(/[,，、|｜;；]{1,10}/).map((s) => s.trim()).filter(Boolean);
+}
+function detectRepeatedTitlePhrase(title) {
+  const lower = title.toLowerCase();
+  const segments = lower.replace(/[｜|_—–\-·•,，。！？!?：:()（）【】[\]/\\]/g, " ").split(/\s{1,20}/).map((s) => s.trim()).filter((s) => s.length >= 2);
+  const counts = /* @__PURE__ */ new Map();
+  for (const tok of segments) {
+    const next = (counts.get(tok) ?? 0) + 1;
+    counts.set(tok, next);
+    if (next >= 3) return tok;
+  }
+  const candidates = /* @__PURE__ */ new Set();
+  for (const seg of segments) {
+    if (seg.length >= 2 && seg.length <= 8) candidates.add(seg);
+    for (const m of seg.matchAll(/[a-z0-9]{2,12}[\u4e00-\u9fa5]{1,4}|[\u4e00-\u9fa5]{2,4}/g)) {
+      candidates.add(m[0]);
+    }
+  }
+  for (const cand of candidates) {
+    let idx = 0;
+    let hits = 0;
+    while ((idx = lower.indexOf(cand, idx)) !== -1) {
+      hits += 1;
+      idx += cand.length;
+      if (hits >= 3) return cand;
+    }
+  }
+  return null;
+}
+function extractHomepageSitemapLastmod(sitemapXml, homepageUrl) {
+  if (!sitemapXml) return null;
+  let normHome;
+  try {
+    const parsed = new URL(homepageUrl);
+    normHome = `${parsed.origin}${parsed.pathname.replace(/\/+$/, "") || "/"}`;
+  } catch {
+    return null;
+  }
+  const slice = sitemapXml.slice(0, 2e5);
+  URL_BLOCK_RE.lastIndex = 0;
+  let match;
+  let blocks = 0;
+  while ((match = URL_BLOCK_RE.exec(slice)) !== null && blocks < 500) {
+    blocks += 1;
+    const block = match[1] ?? "";
+    const locMatch = block.match(/<loc>\s{0,20}([^<\s]{1,300})\s{0,20}<\/loc>/i);
+    const lastmodMatch = block.match(LASTMOD_RE);
+    if (!locMatch?.[1] || !lastmodMatch?.[1]) continue;
+    try {
+      const parsedLoc = new URL(locMatch[1].trim());
+      const normLoc = `${parsedLoc.origin}${parsedLoc.pathname.replace(/\/+$/, "") || "/"}`;
+      if (normLoc === normHome) return lastmodMatch[1];
+    } catch {
+    }
+  }
+  return null;
+}
+var ANALYTICS_TOOL_SIGNATURES = [
+  { label: "\u767E\u5EA6\u7EDF\u8BA1", srcNeedles: ["hm.baidu.com"], hintKeys: ["baidu_hm"] },
+  { label: "Google Analytics / GTM", srcNeedles: ["googletagmanager.com", "google-analytics.com"], hintKeys: ["google_analytics", "gtm"] },
+  { label: "CNZZ / \u53CB\u76DF", srcNeedles: ["cnzz.com", "umeng.com"], hintKeys: ["cnzz"] },
+  { label: "51.la", srcNeedles: ["51.la"], hintKeys: ["51la"] },
+  { label: "Microsoft Clarity", srcNeedles: ["clarity.ms"], hintKeys: ["clarity"] },
+  { label: "Plausible", srcNeedles: ["plausible.io"], hintKeys: ["plausible"] },
+  { label: "Umami", srcNeedles: ["umami"], hintKeys: ["umami"] },
+  { label: "Matomo", srcNeedles: ["matomo", "piwik"], hintKeys: ["matomo"] },
+  { label: "Cloudflare Web Analytics", srcNeedles: ["cloudflareinsights.com"], hintKeys: ["cloudflare_analytics"] },
+  { label: "\u795E\u7B56\u6570\u636E", srcNeedles: ["sensorsdata"], hintKeys: ["sensors"] },
+  { label: "GrowingIO", srcNeedles: ["growingio"], hintKeys: ["growingio"] },
+  { label: "PostHog", srcNeedles: ["posthog"], hintKeys: ["posthog"] },
+  { label: "Vercel Analytics", srcNeedles: ["/_vercel/insights", "va.vercel-scripts.com"], hintKeys: [] }
+];
+function detectAnalyticsTools(doc) {
+  const lowerSrcs = doc.scriptSrcs.map((s) => s.toLowerCase());
+  const hintSet = new Set(doc.inlineAnalyticsHints);
+  const detected = [];
+  for (const sig of ANALYTICS_TOOL_SIGNATURES) {
+    const matchedSrc = sig.srcNeedles.some((needle) => lowerSrcs.some((src) => src.includes(needle)));
+    const matchedHint = sig.hintKeys.some((key) => hintSet.has(key));
+    if (matchedSrc || matchedHint) detected.push(sig.label);
+  }
+  return detected;
+}
+function evaluateTlsBaiduRsa(input, isChinese) {
+  const base = {
+    key: "tls_baidu_rsa",
+    title: "\u767E\u5EA6 HTTPS \u8BC1\u4E66\u517C\u5BB9\u6027\uFF08RSA vs ECDSA\uFF09",
+    category: "china_seo",
+    impact: "\u56FD\u5185\u90E8\u5206\u722C\u866B\u4E0E\u767E\u5EA6\u641C\u7D22\u8D44\u6E90\u5E73\u53F0\u9A8C\u8BC1\u5668\u5BF9\u7EAF ECDSA\uFF08\u5982 Caddy/Let's Encrypt \u9ED8\u8BA4 P-256\uFF09\u5B58\u5728\u63E1\u624B\u517C\u5BB9\u98CE\u9669\uFF0C\u53EF\u80FD\u5BFC\u81F4\u9A8C\u8BC1\u6216\u6293\u53D6\u62A5\u8FDE\u63A5\u5931\u8D25\u3002",
+    recommendation: "\u5728 Caddy \u5BF9\u5E94\u7AD9\u70B9\u5757\u8865\u5145 tls { key_type rsa2048 }\uFF08\u6216\u5728 Nginx/CDN \u914D\u7F6E RSA 2048 \u6216 RSA+ECDSA \u53CC\u8BC1\u4E66\uFF09\u540E\u91CD\u65B0\u7B7E\u53D1\u3002"
+  };
+  if (!input.isHttps) {
+    return { ...base, status: "not_applicable", result: "\u6700\u7EC8\u5730\u5740\u672A\u4F7F\u7528 HTTPS\uFF0C\u8DF3\u8FC7\u767E\u5EA6 TLS \u8BC1\u4E66\u7B97\u6CD5\u68C0\u67E5", evidence: [] };
+  }
+  if (!isChinese) {
+    return { ...base, status: "not_applicable", result: "\u975E\u4E2D\u6587\u7AD9\u70B9\uFF0C\u8DF3\u8FC7\u767E\u5EA6\u4E13\u7528 TLS \u8BC1\u4E66\u7B97\u6CD5\u68C0\u67E5", evidence: [] };
+  }
+  const cert = input.certificate;
+  if (cert.status !== "valid" || !cert.keyType || cert.keyType === "unknown") {
+    return {
+      ...base,
+      status: "unknown",
+      result: cert.reason ? `\u672A\u53D6\u5F97\u8BC1\u4E66\u516C\u94A5\u7B97\u6CD5\uFF08${cert.reason}\uFF09` : "\u672C\u6B21\u672A\u53D6\u5F97\u8BC1\u4E66\u516C\u94A5\u7B97\u6CD5\u4FE1\u606F",
+      evidence: ev("\u8BC1\u4E66\u72B6\u6001", cert.reason ?? cert.status)
+    };
+  }
+  const certDesc = [cert.issuerCn, cert.curve ?? (cert.bits ? `${cert.keyType.toUpperCase()}-${cert.bits}` : cert.keyType.toUpperCase()), cert.cipherName].filter(Boolean).join(" / ");
+  if (cert.keyType === "rsa") {
+    return {
+      ...base,
+      status: "pass",
+      result: `\u5DF2\u4F7F\u7528 RSA${cert.bits ? ` ${cert.bits}-bit` : ""} \u8BC1\u4E66\uFF0C\u517C\u5BB9\u767E\u5EA6/\u5934\u6761/\u641C\u72D7/Google/Bing \u5168\u5F15\u64CE\u63E1\u624B`,
+      evidence: ev("\u8BC1\u4E66\u516C\u94A5", certDesc || "RSA")
+    };
+  }
+  if (cert.rsaFallbackSupported === true) {
+    return {
+      ...base,
+      status: "pass",
+      result: `\u9ED8\u8BA4\u63E1\u624B\u4E3A ECDSA\uFF0C\u4F46\u5DF2\u8BC1\u5B9E\u652F\u6301 TLS 1.2 RSA \u53CC\u8BC1\u4E66\u56DE\u9000\uFF0C\u517C\u5BB9\u56FD\u5185\u641C\u7D22\u5F15\u64CE\u9A8C\u8BC1\u5668`,
+      evidence: [...ev("\u9ED8\u8BA4\u8BC1\u4E66", certDesc || "ECDSA"), ...ev("RSA \u56DE\u9000", "\u652F\u6301 TLS 1.2 RSA \u53CC\u8BC1\u4E66")]
+    };
+  }
+  if (cert.rsaFallbackSupported === false) {
+    return {
+      ...base,
+      status: "issue",
+      result: `\u68C0\u6D4B\u5230\u7EAF ECDSA \u8BC1\u4E66\u4E14\u4E0D\u652F\u6301 TLS 1.2 RSA \u56DE\u9000\uFF08${certDesc || "ECDSA"}\uFF09\uFF0C\u767E\u5EA6\u641C\u7D22\u8D44\u6E90\u5E73\u53F0\u9A8C\u8BC1\u5668\u4E0E\u90E8\u5206\u65E7\u7248\u56FD\u5185\u722C\u866B\u53EF\u80FD\u63E1\u624B\u5931\u8D25`,
+      evidence: [...ev("\u8BC1\u4E66\u516C\u94A5", certDesc || "ECDSA"), ...ev("RSA \u56DE\u9000\u63A2\u6D4B", "TLS 1.2 RSA \u63E1\u624B\u672A\u901A\u8FC7")]
+    };
+  }
+  return {
+    ...base,
+    status: "unknown",
+    result: `\u9ED8\u8BA4\u63E1\u624B\u68C0\u6D4B\u5230 ECDSA \u8BC1\u4E66\uFF08${certDesc || "ECDSA"}\uFF09\uFF0C\u672C\u6B21\u672A\u5B8C\u6210 TLS 1.2 RSA \u53CC\u8BC1\u4E66\u56DE\u9000\u786E\u8BA4`,
+    evidence: ev("\u8BC1\u4E66\u516C\u94A5", certDesc || "ECDSA")
+  };
+}
+function evaluateBaiduVerifyConflict(input) {
+  const base = {
+    key: "baidu_verify_conflict",
+    title: "\u7AD9\u957F\u5E73\u53F0\u9A8C\u8BC1\u8986\u76D6\u4E0E\u51B2\u7A81",
+    category: "china_seo",
+    impact: "\u91CD\u590D\u6302\u8F7D\u591A\u5957\u767E\u5EA6\u9A8C\u8BC1\u7801\u4E14\u65E7\u9A8C\u8BC1\u6587\u4EF6\u5931\u6548\uFF08404\uFF09\u65F6\uFF0C\u82E5\u7AD9\u957F\u5E73\u53F0\u4ECD\u7ED1\u5B9A\u65E7\u9A8C\u8BC1\u65B9\u5F0F\u4F1A\u5BFC\u81F4\u7AD9\u70B9\u9A8C\u8BC1\u5931\u6548\u3001\u4E3B\u52A8\u63A8\u9001\u4E0E\u6536\u5F55\u53D7\u963B\u3002",
+    recommendation: "\u5728\u767E\u5EA6\u641C\u7D22\u8D44\u6E90\u5E73\u53F0\u6838\u5BF9\u5F53\u524D\u751F\u6548\u7684\u9A8C\u8BC1\u65B9\u5F0F\uFF0C\u6E05\u9664\u5931\u6548\u7684\u91CD\u590D\u9A8C\u8BC1\u7801\u4E0E 404 \u9A8C\u8BC1\u6587\u4EF6\uFF1B\u6309\u4E1A\u52A1\u9700\u8981\u8865\u5145\u5176\u4ED6\u641C\u7D22\u5F15\u64CE\u7AD9\u957F\u9A8C\u8BC1\u3002"
+  };
+  const doc = input.homeDoc;
+  if (!doc) {
+    return { ...base, status: "unknown", result: "\u7F3A\u5C11\u9996\u9875\u771F\u5B9E HTML\uFF0C\u672A\u68C0\u67E5\u7AD9\u957F\u5E73\u53F0\u9A8C\u8BC1\u6807\u7B7E", evidence: [] };
+  }
+  const platforms = [
+    { label: "Google", metaName: "google-site-verification" },
+    { label: "\u767E\u5EA6", metaName: "baidu-site-verification" },
+    { label: "\u5934\u6761/\u8C46\u5305", metaName: "bytedance-verification-code" },
+    { label: "\u641C\u72D7", metaName: "sogou_site_verification" },
+    { label: "360", metaName: "360-site-verification" },
+    { label: "Bing", metaName: "msvalidate.01" }
+  ];
+  const detected = [];
+  const missing = [];
+  for (const p of platforms) {
+    if (getHtmlMetaContent(doc, p.metaName)) detected.push(p.label);
+    else missing.push(p.label);
+  }
+  const hasToutiaoPush = doc.inlineAnalyticsHints.includes("toutiao_ttzz") || doc.scriptSrcs.some((src) => src.toLowerCase().includes("bytegoofy.com/goofy/ttzz/push.js"));
+  const baiduCodes = extractBaiduVerifyCodes(doc);
+  if (baiduCodes.length >= 2) {
+    const files = input.baiduVerifyFiles ?? [];
+    const okFiles = files.filter((f) => f.status !== null && f.status >= 200 && f.status < 300);
+    const missingFiles = files.filter((f) => f.status === 404 || f.status === 410);
+    if (okFiles.length > 0 && missingFiles.length > 0) {
+      return {
+        ...base,
+        status: "issue",
+        result: `\u9996\u9875\u540C\u65F6\u6302\u8F7D ${baiduCodes.length} \u5957\u767E\u5EA6\u9A8C\u8BC1\u7801\uFF0C\u5176\u4E2D ${missingFiles.length} \u4E2A\u9A8C\u8BC1\u6587\u4EF6\u8FD4\u56DE 404\u3001${okFiles.length} \u4E2A\u8FD4\u56DE 200\uFF0C\u5B58\u5728\u9A8C\u8BC1\u51B2\u7A81\u6216\u65E7\u9A8C\u8BC1\u5931\u6548\u98CE\u9669`,
+        evidence: [
+          ...ev("\u767E\u5EA6\u9A8C\u8BC1\u6807\u7B7E", baiduCodes.join("\u3001")),
+          ...missingFiles.slice(0, 2).flatMap((f) => ev("\u5931\u6548\u9A8C\u8BC1\u6587\u4EF6", `HTTP ${f.status}`, f.url)),
+          ...okFiles.slice(0, 1).flatMap((f) => ev("\u6709\u6548\u9A8C\u8BC1\u6587\u4EF6", `HTTP ${f.status}`, f.url))
+        ].slice(0, 4)
+      };
+    }
+    return {
+      ...base,
+      status: "info",
+      result: `\u9996\u9875\u540C\u65F6\u5B58\u5728 ${baiduCodes.length} \u5957\u767E\u5EA6\u7AD9\u957F\u9A8C\u8BC1\u6807\u7B7E\uFF08${baiduCodes.join("\u3001")}\uFF09\uFF0C\u5EFA\u8BAE\u6838\u5BF9\u7AD9\u957F\u5E73\u53F0\u5F53\u524D\u751F\u6548\u7684\u4E00\u5957\u5E76\u6E05\u7406\u5197\u4F59\u6807\u7B7E`,
+      evidence: [
+        ...ev("\u767E\u5EA6\u9A8C\u8BC1\u6807\u7B7E", baiduCodes.join("\u3001")),
+        ...ev("\u5DF2\u68C0\u6D4B\u7AD9\u957F\u5E73\u53F0", detected.join("\u3001") || "\u65E0")
+      ]
+    };
+  }
+  const coverageText = detected.length > 0 ? `\u9996\u9875\u5DF2\u68C0\u6D4B\u5230 HTML \u9A8C\u8BC1\u6807\u7B7E\uFF1A${detected.join("\u3001")}${hasToutiaoPush ? "\uFF08\u542B\u5934\u6761\u81EA\u52A8\u6536\u5F55\u811A\u672C\uFF09" : ""}\uFF08\u6CE8\uFF1ADNS TXT \u6216\u7EAF\u6587\u4EF6\u9A8C\u8BC1\u4E0D\u4F1A\u4F53\u73B0\u5728 HTML \u4E2D\uFF09` : "\u9996\u9875\u672A\u68C0\u6D4B\u5230\u5E38\u89C1\u7AD9\u957F\u5E73\u53F0 HTML \u9A8C\u8BC1\u6807\u7B7E\uFF08\u5982\u5DF2\u901A\u8FC7 DNS TXT \u6216\u6587\u4EF6\u9A8C\u8BC1\u53EF\u5FFD\u7565\uFF09";
+  return {
+    ...base,
+    status: "info",
+    result: coverageText,
+    evidence: [
+      ...ev("\u5DF2\u68C0\u6D4B\u6807\u7B7E", detected.join("\u3001") || "\u65E0"),
+      ...ev("\u672A\u89C1 HTML \u6807\u7B7E", missing.join("\u3001") || "\u65E0")
+    ]
+  };
+}
+function evaluateContentLayerDepth(input) {
+  const base = {
+    key: "content_layer_depth",
+    title: "\u5168\u7AD9\u5185\u5BB9\u8D44\u4EA7\u5C42\u539A\u5EA6",
+    category: "content_asset",
+    impact: "\u5168\u7AD9\u82E5\u53EA\u6709\u4E2A\u4F4D\u6570\u4EA7\u54C1/\u62A5\u4EF7/\u5173\u4E8E\u7B49\u8F6C\u5316\u9875\uFF0C\u7F3A\u5C11\u627F\u63A5\u884C\u4E1A\u95EE\u9898\u4E0E\u5B9E\u6D4B\u5BF9\u6BD4\u7684\u5185\u5BB9\u5C42\uFF0C\u641C\u7D22\u5F15\u64CE\u4E0E AI \u51E0\u4E4E\u6CA1\u6709\u53EF\u68C0\u7D22\u4E0E\u53EF\u5F15\u7528\u7684\u957F\u5C3E\u5165\u53E3\u3002",
+    recommendation: "\u4E0A\u7EBF 10\u201315 \u7BC7\u4EE5\u4E0A\u9762\u5411\u771F\u5B9E\u63D0\u95EE\u7684\u95EE\u9898\u578B\u6307\u5357\u3001\u5BA2\u6237\u5B9E\u6D4B\u6848\u4F8B\u4E0E FAQ \u96C6\u7FA4\u9875\uFF0C\u5EFA\u7ACB\u4E3B\u9898\u67A2\u7EBD\u9875\u505A\u5185\u94FE\u805A\u5408\uFF0C\u5E76\u540C\u6B65\u7EB3\u5165 sitemap.xml\u3002"
+  };
+  const doc = input.homeDoc;
+  if (!doc) {
+    return { ...base, status: "unknown", result: "\u7F3A\u5C11\u9996\u9875\u771F\u5B9E HTML\uFF0C\u672A\u8BC4\u4F30\u5168\u7AD9\u5185\u5BB9\u8D44\u4EA7\u5C42", evidence: [] };
+  }
+  const homeContentPaths = /* @__PURE__ */ new Set();
+  const baseUrl = input.finalUrl;
+  if (baseUrl) {
+    let baseHost = "";
+    try {
+      baseHost = new URL(baseUrl).hostname.toLowerCase().replace(/^www\./, "");
+    } catch {
+      baseHost = "";
+    }
+    for (const anchor of doc.anchors.slice(0, 400)) {
+      if (!anchor.href) continue;
+      try {
+        const parsed = new URL(anchor.href, baseUrl);
+        if (!["http:", "https:"].includes(parsed.protocol)) continue;
+        const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+        if (baseHost && host !== baseHost) continue;
+        if (SKIP_STATIC_ASSET_RE.test(parsed.pathname)) continue;
+        if (CONTENT_PATH_RE.test(parsed.pathname)) {
+          homeContentPaths.add(parsed.pathname.replace(/\/+$/, "") || "/");
+        }
+      } catch {
+      }
+    }
+  }
+  const sampledContentPages = input.extraPages.filter((p) => ["article", "faq", "docs"].includes(p.kind)).length;
+  const rawSitemap = input.sitemapHtml;
+  if (rawSitemap && SITEMAP_INDEX_RE.test(rawSitemap.slice(0, 4e3))) {
+    return {
+      ...base,
+      status: "unknown",
+      result: "\u68C0\u6D4B\u5230\u591A\u6587\u4EF6\u7AD9\u70B9\u5730\u56FE\u7D22\u5F15\uFF08sitemapindex\uFF09\uFF0C\u672A\u5C55\u5F00\u5168\u7AD9\u5B50\u6E05\u5355\uFF0C\u4E0D\u5224\u4F5C\u5185\u5BB9\u5C42\u7F3A\u5931",
+      evidence: ev("\u7AD9\u70B9\u5730\u56FE\u7C7B\u578B", "sitemapindex\uFF08\u591A\u6587\u4EF6\u7D22\u5F15\uFF09")
+    };
+  }
+  if (rawSitemap && usableUrlSitemap(rawSitemap)) {
+    const slice = rawSitemap.slice(0, 2e5);
+    const uniquePaths = /* @__PURE__ */ new Set();
+    const contentPaths = /* @__PURE__ */ new Set();
+    SITEMAP_LOC_RE2.lastIndex = 0;
+    let match;
+    let scanned = 0;
+    while ((match = SITEMAP_LOC_RE2.exec(slice)) !== null && scanned < 500) {
+      scanned += 1;
+      try {
+        const parsed = new URL(match[1].trim());
+        if (SKIP_STATIC_ASSET_RE.test(parsed.pathname)) continue;
+        const normPath = parsed.pathname.replace(/\/+$/, "") || "/";
+        uniquePaths.add(normPath);
+        if (CONTENT_PATH_RE.test(normPath)) contentPaths.add(normPath);
+      } catch {
+      }
+    }
+    const sitemapUrlCount = uniquePaths.size;
+    const contentUrlCount = contentPaths.size;
+    if (sitemapUrlCount > 0 && sitemapUrlCount <= 10 && contentUrlCount <= 1 && sampledContentPages <= 1) {
+      return {
+        ...base,
+        status: "issue",
+        result: `\u5168\u7AD9\u53EF\u7D22\u5F15\u9875\u9762\u4EC5 ${sitemapUrlCount} \u9875\uFF0C\u5176\u4E2D\u5185\u5BB9/\u6307\u5357/\u6848\u4F8B\u7C7B\u9875\u9762\u4EC5 ${contentUrlCount} \u9875\uFF0C\u51E0\u4E4E\u5168\u90E8\u4E3A\u4EA7\u54C1\u6216\u8F6C\u5316\u9875\uFF0C\u7F3A\u5C11\u627F\u63A5\u884C\u4E1A\u641C\u7D22\u7684\u5185\u5BB9\u8D44\u4EA7\u5C42`,
+        evidence: [
+          ...ev("sitemap \u9875\u9762\u603B\u6570", `${sitemapUrlCount} \u9875`),
+          ...ev("\u5185\u5BB9\u578B\u8DEF\u5F84\u6570", `${contentUrlCount} \u9875\uFF08${[...contentPaths].slice(0, 3).join("\u3001") || "\u65E0"}\uFF09`),
+          ...ev("\u9996\u9875\u5185\u5BB9\u680F\u76EE\u5165\u53E3", `${homeContentPaths.size} \u4E2A`)
+        ]
+      };
+    }
+    if (sitemapUrlCount <= 20 && contentUrlCount <= 2) {
+      return {
+        ...base,
+        status: "info",
+        result: `\u7AD9\u70B9\u5730\u56FE\u5171 ${sitemapUrlCount} \u9875\u3001\u5185\u5BB9\u578B\u9875\u9762 ${contentUrlCount} \u9875\uFF0C\u5185\u5BB9\u8D44\u4EA7\u5C42\u504F\u8584\uFF0C\u5EFA\u8BAE\u6301\u7EED\u8865\u5145\u95EE\u7B54\u578B\u6307\u5357\u4E0E\u6848\u4F8B\u9875`,
+        evidence: [
+          ...ev("sitemap \u9875\u9762\u603B\u6570", `${sitemapUrlCount} \u9875`),
+          ...ev("\u5185\u5BB9\u578B\u8DEF\u5F84\u6570", `${contentUrlCount} \u9875`)
+        ]
+      };
+    }
+    return {
+      ...base,
+      status: "pass",
+      result: `\u7AD9\u70B9\u5730\u56FE\u5171 ${sitemapUrlCount} \u4E2A\u9875\u9762\uFF0C\u542B ${contentUrlCount} \u4E2A\u5185\u5BB9/\u6307\u5357/\u6848\u4F8B\u7C7B\u9875\u9762\uFF0C\u5DF2\u5177\u5907\u5185\u5BB9\u5C42\u57FA\u7840`,
+      evidence: [
+        ...ev("sitemap \u9875\u9762\u603B\u6570", `${sitemapUrlCount} \u9875`),
+        ...ev("\u5185\u5BB9\u578B\u8DEF\u5F84\u6570", `${contentUrlCount} \u9875`)
+      ]
+    };
+  }
+  if (homeContentPaths.size >= 3) {
+    return {
+      ...base,
+      status: "pass",
+      result: `\u672A\u8BFB\u5230\u5355\u5C42 sitemap\uFF0C\u4F46\u9996\u9875\u5185\u94FE\u5DF2\u53D1\u73B0 ${homeContentPaths.size} \u4E2A\u5185\u5BB9/\u6307\u5357/\u6848\u4F8B\u7C7B\u5165\u53E3`,
+      evidence: ev("\u9996\u9875\u5185\u5BB9\u5165\u53E3", [...homeContentPaths].slice(0, 5).join("\u3001"))
+    };
+  }
+  return {
+    ...base,
+    status: "info",
+    result: `\u672A\u8BFB\u5230\u53EF\u7EDF\u8BA1\u7684\u5355\u5C42 sitemap\uFF0C\u4E14\u9996\u9875\u4EC5\u53D1\u73B0 ${homeContentPaths.size} \u4E2A\u5185\u5BB9/\u6848\u4F8B/FAQ \u5165\u53E3\uFF0C\u5EFA\u8BAE\u8865\u9F50 sitemap \u4E0E\u5185\u5BB9\u680F\u76EE`,
+    evidence: ev("\u9996\u9875\u5185\u5BB9\u5165\u53E3", homeContentPaths.size ? [...homeContentPaths].join("\u3001") : "\u672A\u53D1\u73B0")
+  };
+}
+function evaluateTdkChinaSeo(input, isChinese) {
+  const base = {
+    key: "tdk_china_seo",
+    title: "\u8DE8\u5F15\u64CE TDK / H1 / \u5173\u952E\u8BCD\u4E0E\u79FB\u52A8\u9002\u914D",
+    category: "china_seo",
+    impact: "\u4E2D\u6587\u641C\u7D22\u7ED3\u679C\u9875\uFF08\u5982\u767E\u5EA6\uFF09\u901A\u5E38\u5728 32 \u5B57\u5DE6\u53F3\u622A\u65AD\u8FC7\u957F\u6807\u9898\uFF1B\u6807\u9898\u91CD\u590D\u5806\u8BCD\u3001keywords \u5806\u780C\u6216 Title \u4E0E H1 \u4E3B\u9898\u8131\u8282\u4F1A\u964D\u4F4E\u68C0\u7D22\u7406\u89E3\u5EA6\u4E0E\u70B9\u51FB\u7387\u3002",
+    recommendation: '\u4E2D\u6587\u7AD9\u5EFA\u8BAE\u5C06\u6838\u5FC3\u9875\u9762 <title> \u63A7\u5236\u5728 26\u201330 \u5B57\u5E76\u5C06\u6838\u5FC3\u4E1A\u52A1\u8BCD\u524D\u7F6E\uFF0C\u907F\u514D\u540C\u4E00\u8BCD\u91CD\u590D \u22653 \u6B21\uFF1Bkeywords \u63A7\u5236\u5728 5\u20138 \u8BCD\u4EE5\u5185\uFF0C\u5E76\u8865\u9F50 <meta name="applicable-device" content="pc,mobile">\u3002'
+  };
+  const doc = input.homeDoc;
+  if (!doc) {
+    return { ...base, status: "unknown", result: "\u7F3A\u5C11\u9996\u9875\u771F\u5B9E HTML\uFF0C\u672A\u68C0\u67E5 TDK \u4E0E\u79FB\u52A8\u9002\u914D\u89C4\u5219", evidence: [] };
+  }
+  const title = (doc.title ?? "").trim();
+  const h1 = (doc.headings.find((h) => h.level === 1)?.text ?? "").trim();
+  const keywordsRaw = (getHtmlMetaContent(doc, "keywords") ?? "").trim();
+  const keywordsList = keywordsRaw ? splitMetaKeywords(keywordsRaw) : [];
+  const applicableDevice = (getHtmlMetaContent(doc, "applicable-device") ?? "").trim();
+  const maxTitleChars = isChinese ? BAIDU_TITLE_MAX_CHARS : GLOBAL_TITLE_MAX_CHARS;
+  const notes = [];
+  const proofs = [];
+  if (title.length > maxTitleChars) {
+    notes.push(`\u9996\u9875 <title> \u957F\u5EA6\u4E3A ${title.length} \u5B57\uFF08\u8D85\u8FC7${isChinese ? "\u767E\u5EA6\u5EFA\u8BAE\u4E0A\u9650 32 \u5B57" : "\u5EFA\u8BAE\u4E0A\u9650 60 \u5B57\u7B26"}\uFF0C\u641C\u7D22\u7ED3\u679C\u6613\u88AB\u622A\u65AD\uFF09`);
+    proofs.push(...ev("\u9996\u9875\u6807\u9898\u957F\u5EA6", `${title.length} \u5B57\uFF1A${title.slice(0, 60)}`));
+  }
+  if (isChinese && input.extraPages.length > 0) {
+    const overSubpages = input.extraPages.map((p) => ({ url: p.url, len: (p.doc.title ?? "").trim().length })).filter((p) => p.len > BAIDU_TITLE_MAX_CHARS);
+    if (overSubpages.length > 0) {
+      const maxLen = Math.max(...overSubpages.map((p) => p.len));
+      notes.push(`\u62BD\u6837\u5185\u9875\u4E2D\u6709 ${overSubpages.length}/${input.extraPages.length} \u9875 <title> \u8D85\u8FC7 32 \u5B57\uFF08\u6700\u957F ${maxLen} \u5B57\uFF09`);
+      proofs.push(...ev("\u8D85\u957F\u5185\u9875\u62BD\u6837", overSubpages.slice(0, 2).map((p) => `${p.len}\u5B57 ${p.url}`).join("\uFF1B")));
+    }
+  }
+  const repeatedPhrase = title ? detectRepeatedTitlePhrase(title) : null;
+  if (repeatedPhrase) {
+    notes.push(`<title> \u4E2D\u201C${repeatedPhrase}\u201D\u91CD\u590D\u51FA\u73B0 \u22653 \u6B21\uFF0C\u5B58\u5728\u641C\u7D22\u7B97\u6CD5\u5224\u4F5C\u6807\u9898\u5806\u780C\u7684\u98CE\u9669`);
+    proofs.push(...ev("\u6807\u9898\u91CD\u590D\u8BCD", repeatedPhrase));
+  }
+  if (keywordsList.length > 10 || keywordsRaw.length > 130) {
+    notes.push(`meta keywords \u5171 ${keywordsList.length} \u4E2A\u8BCD\uFF08${keywordsRaw.length} \u5B57\u7B26\uFF09\uFF0C\u5B58\u5728\u5806\u780C\u4FE1\u53F7`);
+    proofs.push(...ev("meta keywords", `${keywordsList.length} \u8BCD / ${keywordsRaw.length} \u5B57\u7B26`));
+  }
+  if (title && h1) {
+    const titleTerms = extractMeaningfulTerms(title);
+    const h1Lower = h1.toLowerCase();
+    const matched = titleTerms.filter((term) => h1Lower.includes(term));
+    if (titleTerms.length >= 2 && matched.length === 0) {
+      notes.push(`\u9996\u9875 <title> \u4E0E <h1> \u7F3A\u5C11\u5171\u540C\u6838\u5FC3\u8BCD\uFF08H1\uFF1A\u201C${h1.slice(0, 32)}\u201D\uFF09`);
+      proofs.push(...ev("H1 \u5BF9\u9F50", `H1\uFF1A${h1.slice(0, 50)}`));
+    }
+  }
+  if (isChinese && !applicableDevice) {
+    notes.push('\u4E2D\u6587\u9875\u672A\u58F0\u660E <meta name="applicable-device" content="pc,mobile">');
+    proofs.push(...ev("\u79FB\u52A8\u9002\u914D\u58F0\u660E", "\u672A\u58F0\u660E applicable-device"));
+  }
+  if (notes.length > 0) {
+    return {
+      ...base,
+      status: "info",
+      result: notes.join("\uFF1B"),
+      evidence: proofs.slice(0, 4)
+    };
+  }
+  return {
+    ...base,
+    status: "pass",
+    result: `\u9996\u9875\u6807\u9898\uFF08${title.length} \u5B57\uFF09\u3001H1 \u6838\u5FC3\u8BCD\u5BF9\u9F50\u3001meta keywords\uFF08${keywordsList.length} \u8BCD\uFF09${isChinese ? "\u4E0E\u767E\u5EA6\u79FB\u52A8\u9002\u914D\u58F0\u660E" : ""}\u5747\u7B26\u5408\u89C4\u8303`,
+    evidence: ev("\u6807\u9898\u957F\u5EA6", `${title.length} \u5B57`)
+  };
+}
+function evaluateBaiduDateUpdate(input, isChinese) {
+  const base = {
+    key: "baidu_date_update",
+    title: "\u767E\u5EA6\u65F6\u95F4\u56E0\u5B50\uFF08dateUpdate\uFF09",
+    category: "china_seo",
+    impact: '\u767E\u5EA6\u641C\u7D22\u5F15\u64CE\u4F18\u5148\u8BFB\u53D6 <meta name="dateUpdate"> \u5224\u65AD\u7F51\u9875\u66F4\u65B0\u65F6\u6548\uFF1B\u4EC5\u5728\u9875\u9762\u6B63\u6587\u5199\u53EF\u89C1\u66F4\u65B0\u65E5\u671F\u65F6\uFF0C\u767E\u5EA6\u53EF\u80FD\u5FFD\u7565\u65F6\u6548\u52A0\u6743\u3002',
+    recommendation: '\u5728\u4E2D\u6587\u9875\u9762 <head> \u6DFB\u52A0 <meta name="dateUpdate" content="YYYY-MM-DD">\uFF0C\u5E76\u4E0E JSON-LD dateModified\u3001sitemap <lastmod> \u4FDD\u6301\u540C\u6B65\u3002'
+  };
+  if (!input.homeDoc) {
+    return { ...base, status: "unknown", result: "\u7F3A\u5C11\u9996\u9875\u771F\u5B9E HTML\uFF0C\u672A\u68C0\u67E5\u767E\u5EA6\u65F6\u95F4\u56E0\u5B50", evidence: [] };
+  }
+  if (!isChinese) {
+    return { ...base, status: "not_applicable", result: "\u975E\u4E2D\u6587\u7AD9\u70B9\uFF0C\u8DF3\u8FC7\u767E\u5EA6\u65F6\u95F4\u56E0\u5B50\u68C0\u67E5", evidence: [] };
+  }
+  const dateUpdate = getHtmlMetaContent(input.homeDoc, "dateUpdate");
+  if (!dateUpdate) {
+    return {
+      ...base,
+      status: "info",
+      result: '\u4E2D\u6587\u7AD9\u9996\u9875\u672A\u914D\u7F6E <meta name="dateUpdate"> \u767E\u5EA6\u65F6\u95F4\u56E0\u5B50',
+      evidence: ev("meta[name=dateUpdate]", "\u672A\u58F0\u660E")
+    };
+  }
+  if (!DATE_VALUE_RE.test(dateUpdate)) {
+    return {
+      ...base,
+      status: "info",
+      result: `\u5DF2\u58F0\u660E <meta name="dateUpdate">\uFF0C\u4F46\u683C\u5F0F\uFF08${dateUpdate}\uFF09\u4E0D\u89C4\u8303\uFF0C\u5EFA\u8BAE\u4F7F\u7528 YYYY-MM-DD`,
+      evidence: ev("meta[name=dateUpdate]", dateUpdate)
+    };
+  }
+  return {
+    ...base,
+    status: "pass",
+    result: `\u5DF2\u914D\u7F6E\u767E\u5EA6\u65F6\u95F4\u56E0\u5B50 dateUpdate\uFF1A${dateUpdate}`,
+    evidence: ev("meta[name=dateUpdate]", dateUpdate)
+  };
+}
+function evaluateEntitySchemaCompleteness(input) {
+  const base = {
+    key: "entity_schema_completeness",
+    title: "\u5B9E\u4F53 Schema \u4E0E\u4F5C\u8005\u7F72\u540D\u5B8C\u6574\u5EA6",
+    category: "entity_and_measurement",
+    impact: "Organization \u82E5\u7F3A\u5C11\u5916\u90E8\u5B98\u65B9\u4E3B\u4F53 sameAs\u3001\u529E\u516C\u5730\u5740\u3001\u8054\u7CFB\u7535\u8BDD\u6216\u6210\u7ACB\u65E5\u671F\uFF0C\u6216\u5185\u5BB9\u9875\u4F5C\u8005\u4EC5\u6807\u6CE8\u673A\u6784\u800C\u65E0\u4E2A\u4EBA/\u5BA1\u6838\u56E2\u961F\u7F72\u540D\uFF0CAI \u8F83\u96BE\u5B8C\u6210\u5B9E\u4F53\u5F52\u4E00\u4E0E\u53EF\u4FE1\u5EA6\u6838\u9A8C\u3002",
+    recommendation: "\u4E3A Organization \u8865\u9F50\u771F\u5B9E address\u3001telephone\u3001foundingDate \u4E0E\u5916\u90E8\u5B98\u65B9\u4E3B\u9875 sameAs\uFF08\u6BCD\u516C\u53F8\u6216\u5144\u5F1F\u4EA7\u54C1\u5E94\u653E\u5728 parentOrganization\uFF0C\u4E0D\u8981\u6DF7\u5165 sameAs\uFF09\uFF1B\u6587\u7AE0/\u6307\u5357\u9875\u8865\u5145\u4E2A\u4EBA\u6216\u56E2\u961F\u7F72\u540D\u3002"
+  };
+  if (!input.homeDoc || !input.homeJsonLd) {
+    return { ...base, status: "unknown", result: "\u7F3A\u5C11\u9996\u9875\u771F\u5B9E HTML\uFF0C\u672A\u68C0\u67E5\u5B9E\u4F53 Schema \u5B8C\u6574\u5EA6", evidence: [] };
+  }
+  const org = input.homeJsonLd;
+  const notes = [];
+  const proofs = [];
+  if (!org.hasOrganization) {
+    notes.push("\u9996\u9875\u672A\u58F0\u660E Organization / Corporation / LocalBusiness \u7ED3\u6784\u5316\u4E3B\u4F53");
+    proofs.push(...ev("Organization \u8282\u70B9", "\u672A\u58F0\u660E"));
+  } else {
+    const missingOrgFields = [];
+    if (org.sameAsDomains.length === 0) missingOrgFields.push("sameAs\uFF08\u5916\u90E8\u5B98\u65B9\u8D26\u53F7/\u767E\u79D1\uFF09");
+    if (!org.hasAddress) missingOrgFields.push("address\uFF08\u529E\u516C\u5730\u5740\uFF09");
+    if (!org.hasTelephone) missingOrgFields.push("telephone\uFF08\u8054\u7CFB\u7535\u8BDD\uFF09");
+    if (!org.hasFoundingDate) missingOrgFields.push("foundingDate\uFF08\u6210\u7ACB\u65F6\u95F4\uFF09");
+    if (missingOrgFields.length > 0) {
+      notes.push(`Organization \u4E3B\u4F53\u7F3A\u5C11\uFF1A${missingOrgFields.join("\u3001")}`);
+      proofs.push(...ev("\u7F3A\u5931\u4E3B\u4F53\u5B57\u6BB5", missingOrgFields.join("\u3001")));
+    } else {
+      proofs.push(...ev("Organization \u5B57\u6BB5", "name / sameAs / address / telephone / foundingDate \u9F50\u5907"));
+    }
+  }
+  const allJsonLds = [org, ...input.extraJsonLds];
+  const hasAnyArticle = allJsonLds.some((j) => j.hasArticleNode);
+  const articleAuthorTypes = new Set(allJsonLds.flatMap((j) => j.articleAuthorTypes));
+  if (hasAnyArticle && !articleAuthorTypes.has("Person")) {
+    const onlyOrg = articleAuthorTypes.has("Organization");
+    notes.push(
+      onlyOrg ? "Article \u7ED3\u6784\u5316\u6570\u636E\u7684 author \u4EC5\u6307\u5411\u673A\u6784\u4E3B\u4F53\uFF0C\u7F3A\u5C11\u53EF\u6838\u9A8C\u7684\u4E2A\u4EBA\u4F5C\u8005\u6216\u7F16\u8F91/\u5BA1\u6838\u56E2\u961F\u7F72\u540D" : "Article \u7ED3\u6784\u5316\u6570\u636E\u672A\u58F0\u660E\u4E2A\u4EBA\u4F5C\u8005\uFF08Person\uFF09\u7F72\u540D"
+    );
+    proofs.push(...ev("Article \u4F5C\u8005\u7C7B\u578B", onlyOrg ? "\u4EC5 Organization" : "\u672A\u58F0\u660E Person"));
+  }
+  if (notes.length > 0) {
+    return {
+      ...base,
+      status: "info",
+      result: notes.join("\uFF1B"),
+      evidence: proofs.slice(0, 4)
+    };
+  }
+  return {
+    ...base,
+    status: "pass",
+    result: "Organization \u6838\u5FC3\u4E3B\u4F53\u5B57\u6BB5\u4E0E\u5185\u5BB9\u4F5C\u8005\u7F72\u540D\u4FE1\u53F7\u5B8C\u6574",
+    evidence: proofs.slice(0, 4)
+  };
+}
+function evaluateAnalyticsTracking(input) {
+  const base = {
+    key: "analytics_tracking",
+    title: "\u7EDF\u8BA1\u4E0E\u8F6C\u5316\u53EF\u6D4B\u91CF\u6027",
+    category: "entity_and_measurement",
+    impact: "\u672A\u90E8\u7F72\u7F51\u7AD9\u7EDF\u8BA1\u4E0E\u8F6C\u5316\u4E8B\u4EF6\u57CB\u70B9\u65F6\uFF0C\u65E0\u6CD5\u533A\u5206\u81EA\u7136\u641C\u7D22\u3001AI \u5F15\u64CE\u5F15\u6D41\u4E0E\u76F4\u63A5\u8BBF\u95EE\uFF0C\u4E5F\u96BE\u4EE5\u9A8C\u8BC1\u4F18\u5316\u524D\u540E\u7684\u7EBF\u7D22\u589E\u957F\u3002",
+    recommendation: "\u63A5\u5165\u767E\u5EA6\u7EDF\u8BA1\u3001GA4\u3001Umami \u6216 Plausible \u7B49\u8F7B\u91CF\u7EDF\u8BA1\u5DE5\u5177\uFF0C\u5E76\u4E3A\u5173\u952E\u6309\u94AE/\u7559\u8D44\u8868\u5355\u914D\u7F6E\u4E8B\u4EF6\u7EDF\u8BA1\uFF1B\u5BF9\u65E0 Referer \u7684 App \u5185\u8BBF\u95EE\u53EF\u5728\u8868\u5355\u589E\u52A0\u201C\u4E86\u89E3\u6E20\u9053\u201D\u81EA\u8FF0\u9009\u9879\u3002"
+  };
+  if (!input.homeDoc) {
+    return { ...base, status: "unknown", result: "\u7F3A\u5C11\u9996\u9875\u771F\u5B9E HTML\uFF0C\u672A\u68C0\u67E5\u7EDF\u8BA1\u4EE3\u7801", evidence: [] };
+  }
+  const detected = detectAnalyticsTools(input.homeDoc);
+  if (detected.length > 0) {
+    return {
+      ...base,
+      status: "pass",
+      result: `\u5DF2\u68C0\u51FA\u7F51\u7AD9\u7EDF\u8BA1/\u5206\u6790\u811A\u672C\uFF1A${detected.join("\u3001")}`,
+      evidence: ev("\u68C0\u51FA\u7EDF\u8BA1\u5DE5\u5177", detected.join("\u3001"))
+    };
+  }
+  return {
+    ...base,
+    status: "info",
+    result: "\u9996\u9875\u6E90\u7801\u672A\u68C0\u51FA\u5E38\u89C1\u7F51\u7AD9\u7EDF\u8BA1\u811A\u672C\uFF08\u82E5\u4F9D\u8D56\u670D\u52A1\u7AEF\u65E5\u5FD7\u6216\u5EF6\u8FDF\u52A0\u8F7D\u5BB9\u5668\u53EF\u5FFD\u7565\uFF09\uFF1B\u672A\u90E8\u7F72\u7EDF\u8BA1\u5C06\u96BE\u4EE5\u5F52\u56E0\u641C\u7D22\u4E0E AI \u5F15\u6D41\u6548\u679C",
+    evidence: ev("\u5DF2\u626B\u63CF\u811A\u672C\u6570", `${input.homeDoc.scriptCount} \u4E2A`)
+  };
+}
+function evaluateAiManifestSync(input) {
+  const base = {
+    key: "ai_manifest_sync",
+    title: "AI \u53D1\u73B0\u6E05\u5355\u4E0E Sitemap \u53E3\u5F84\u540C\u6B65",
+    category: "china_seo",
+    impact: "\u9996\u9875\u5DF2\u66F4\u65B0\u6807\u9898\u3001\u4E1A\u52A1\u5B9A\u4F4D\u6216\u4FEE\u6539\u65E5\u671F\uFF0C\u4F46 llms.txt \u6216 sitemap <lastmod> \u4ECD\u505C\u7559\u5728\u65E7\u7248\u672C\u65F6\uFF0C\u641C\u7D22\u5F15\u64CE\u4E0E\u5927\u6A21\u578B\u53EF\u80FD\u6293\u5230\u8FC7\u671F\u53E3\u5F84\u3002",
+    recommendation: "\u5728\u53D1\u7248\u6216\u6784\u5EFA\u811A\u672C\u4E2D\u4FDD\u6301\u9996\u9875 title/H1\u3001JSON-LD dateModified\u3001llms.txt \u4E0E sitemap.xml <lastmod> \u540C\u6B65\u66F4\u65B0\u3002"
+  };
+  if (!input.homeDoc || !input.finalUrl) {
+    return { ...base, status: "unknown", result: "\u7F3A\u5C11\u9996\u9875\u771F\u5B9E HTML\uFF0C\u672A\u6BD4\u5BF9\u53D1\u73B0\u6E05\u5355\u540C\u6B65\u60C5\u51B5", evidence: [] };
+  }
+  const title = (input.homeDoc.title ?? "").trim();
+  const h1 = (input.homeDoc.headings.find((h) => h.level === 1)?.text ?? "").trim();
+  const jsonLdDate = (input.homeJsonLd?.dateModifiedValues ?? []).map((v) => v.match(/(\d{4}-\d{2}-\d{2})/)?.[1] ?? null).find((v) => Boolean(v)) ?? null;
+  const sitemapDate = input.sitemapHtml ? extractHomepageSitemapLastmod(input.sitemapHtml, input.finalUrl) : null;
+  const llmsText = input.llmsText?.trim() ? input.llmsText : null;
+  if (!llmsText && !sitemapDate) {
+    return {
+      ...base,
+      status: "not_applicable",
+      result: "\u672A\u914D\u7F6E llms.txt \u6216\u9996\u9875 sitemap <lastmod>\uFF0C\u8DF3\u8FC7\u53E3\u5F84\u540C\u6B65\u6BD4\u5BF9",
+      evidence: []
+    };
+  }
+  const notes = [];
+  const proofs = [];
+  if (llmsText) {
+    const llmsLower = llmsText.toLowerCase();
+    const titleSegments = `${title} ${h1}`.split(/[｜|—–\-·•,，。！？!?：:\s]{1,10}/).map((s) => s.trim()).filter((s) => s.length >= 3 && !/^本地测试$/i.test(s));
+    const uniqueSegments = [...new Set(titleSegments)].slice(0, 8);
+    if (uniqueSegments.length >= 2) {
+      const matched = uniqueSegments.filter((seg) => llmsLower.includes(seg.toLowerCase()));
+      if (matched.length / uniqueSegments.length < 0.25) {
+        notes.push(`llms.txt \u4E0E\u9996\u9875\u6700\u65B0\u6807\u9898/H1 \u5B58\u5728\u53E3\u5F84\u6F02\u79FB\uFF08\u9996\u9875 ${uniqueSegments.length} \u4E2A\u6838\u5FC3\u77ED\u8BED\u4EC5\u547D\u4E2D ${matched.length} \u4E2A\uFF09`);
+        proofs.push(...ev("llms.txt \u77ED\u8BED\u547D\u4E2D", `${matched.length}/${uniqueSegments.length}`));
+      }
+    }
+    if (jsonLdDate) {
+      const llmsDate = llmsText.match(/(\d{4}-\d{2}-\d{2})/)?.[1] ?? null;
+      if (llmsDate && llmsDate < jsonLdDate) {
+        notes.push(`llms.txt \u6807\u6CE8\u65E5\u671F\uFF08${llmsDate}\uFF09\u843D\u540E\u4E8E\u9996\u9875\u66F4\u65B0\u65E5\u671F\uFF08${jsonLdDate}\uFF09`);
+        proofs.push(...ev("llms.txt \u65E5\u671F", `${llmsDate} < ${jsonLdDate}`));
+      }
+    }
+  }
+  if (jsonLdDate && sitemapDate && sitemapDate !== jsonLdDate) {
+    notes.push(`sitemap.xml \u9996\u9875 <lastmod>\uFF08${sitemapDate}\uFF09\u4E0E\u9996\u9875 JSON-LD dateModified\uFF08${jsonLdDate}\uFF09\u4E0D\u4E00\u81F4`);
+    proofs.push(...ev("\u65E5\u671F\u5DEE\u5F02", `sitemap ${sitemapDate} vs dateModified ${jsonLdDate}`));
+  }
+  if (notes.length > 0) {
+    return {
+      ...base,
+      status: "info",
+      result: notes.join("\uFF1B"),
+      evidence: proofs.slice(0, 4)
+    };
+  }
+  return {
+    ...base,
+    status: "pass",
+    result: "\u9996\u9875\u6807\u9898/\u66F4\u65B0\u65E5\u671F\u4E0E llms.txt\u3001sitemap.xml \u4FDD\u6301\u540C\u6B65\uFF0C\u65E0\u660E\u663E\u53E3\u5F84\u6F02\u79FB",
+    evidence: [
+      ...jsonLdDate ? ev("\u9996\u9875 dateModified", jsonLdDate) : [],
+      ...sitemapDate ? ev("sitemap lastmod", sitemapDate) : []
+    ]
+  };
+}
+function evaluateWebsiteSupplementalChecks(input) {
+  const isChinese = input.homeDoc ? isChineseHtmlDocument(input.homeDoc) : false;
+  return [
+    evaluateTlsBaiduRsa(input, isChinese),
+    evaluateBaiduVerifyConflict(input),
+    evaluateContentLayerDepth(input),
+    evaluateTdkChinaSeo(input, isChinese),
+    evaluateBaiduDateUpdate(input, isChinese),
+    evaluateEntitySchemaCompleteness(input),
+    evaluateAnalyticsTracking(input),
+    evaluateAiManifestSync(input)
+  ];
+}
+
+// ../../apps/web/lib/key-social-hub/geo/website-check/collect.ts
+var PAGE_TIMEOUT_MS = 8e3;
+var RSA_FALLBACK_TIMEOUT_MS = 3e3;
+var RESOURCE_LIMIT = 5;
+var EXTRA_PAGE_LIMIT = 4;
+var LLMS_LINK_LIMIT = 5;
+var BAIDU_VERIFY_FILE_LIMIT = 3;
+var CRAWLER_PROBE_CONCURRENCY = 2;
+var OWN_USER_AGENT = "KeyGEOWebsiteCheck/1.0 (+https://www.keygeo.cn/)";
+var AI_CRAWLER_PROBES = [
+  { agent: "GPTBot", label: "GPTBot\uFF08OpenAI\uFF09", userAgent: "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko); compatible; GPTBot/1.1; +https://openai.com/gptbot" },
+  { agent: "OAI-SearchBot", label: "OAI-SearchBot\uFF08ChatGPT \u641C\u7D22\uFF09", userAgent: "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko); compatible; OAI-SearchBot/1.0; +https://openai.com/searchbot" },
+  { agent: "ClaudeBot", label: "ClaudeBot\uFF08Anthropic\uFF09", userAgent: "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; ClaudeBot/1.0; +claudebot@anthropic.com)" },
+  { agent: "PerplexityBot", label: "PerplexityBot\uFF08Perplexity\uFF09", userAgent: "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; PerplexityBot/1.0; +https://perplexity.ai/perplexitybot)" },
+  { agent: "Bytespider", label: "Bytespider\uFF08\u5B57\u8282\u8DF3\u52A8\uFF09", userAgent: "Mozilla/5.0 (Linux; Android 5.0) AppleWebKit/537.36 (KHTML, like Gecko) Mobile Safari/537.36 (compatible; Bytespider; spider-feedback@bytedance.com)" },
+  { agent: "Baiduspider", label: "Baiduspider\uFF08\u767E\u5EA6\uFF09", userAgent: "Mozilla/5.0 (compatible; Baiduspider/2.0; +http://www.baidu.com/search/spider.html)" }
+];
+var WEBSITE_TARGET_OUTSIDE = "\u5730\u5740\u8DF3\u8F6C\u8D85\u51FA\u6307\u5B9A\u7F51\u7AD9\u8303\u56F4";
+var WEBSITE_TARGET_UNAVAILABLE = "\u6307\u5B9A\u7F51\u7AD9\u672A\u901A\u8FC7\u5B89\u5168\u8BBF\u95EE\u68C0\u67E5";
+var WebsiteTargetScopeError = class extends Error {
+  constructor(reason = WEBSITE_TARGET_OUTSIDE) {
+    super(reason);
+  }
+};
+function fetchProbe(url, options, control) {
+  const fetchImpl = async (input, init) => {
+    await control.assertActive?.();
+    init?.signal?.throwIfAborted();
+    return fetch(input, init);
+  };
+  return safeFetch(url, { ...options, signal: control.signal }, { timeoutMs: PAGE_TIMEOUT_MS, fetchImpl, assertTarget: control.assertTarget });
+}
+async function withProbe(control, work) {
+  if (!control.probeTimeoutMs) return work(control.signal);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error("\u7F51\u7AD9\u5355\u9875\u8BFB\u53D6\u8D85\u65F6")), control.probeTimeoutMs);
+  const signal = control.signal ? AbortSignal.any([control.signal, controller.signal]) : controller.signal;
+  try {
+    return await abortable(() => work(signal), signal);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function abortable(work, signal) {
+  signal?.throwIfAborted();
+  if (!signal) return work();
+  let abort = () => {
+  };
+  try {
+    return await Promise.race([work(), new Promise((_, reject) => {
+      abort = () => reject(signal.reason);
+      signal.addEventListener("abort", abort, { once: true });
+      if (signal.aborted) abort();
+    })]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
+}
+function rethrowControl(error, control) {
+  if (!control.probeTimeoutMs) return;
+  control.signal?.throwIfAborted();
+  if (error instanceof WebsiteTargetScopeError || isApiError(error) && [401, 403].includes(error.status)) throw error;
+}
+async function readBoundedBody(response, maxBytes, signal) {
+  const declared = response.headers.get("content-length");
+  if (declared && Number(declared) > maxBytes) throw new Error("RESPONSE_TOO_LARGE");
+  const reader = response.body?.getReader();
+  if (!reader) return "";
+  const chunks = [];
+  let total = 0;
+  try {
+    for (; ; ) {
+      const { done, value } = await abortable(() => reader.read(), signal);
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        throw new Error("RESPONSE_TOO_LARGE");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    if (signal?.aborted) void reader.cancel().catch(() => {
+    });
+    reader.releaseLock();
+  }
+  return new TextDecoder().decode(Buffer.concat(chunks));
+}
+async function captureWebsiteCheckPage(url, control = {}, fetcher = fetchProbe, userAgent = OWN_USER_AGENT) {
+  return withProbe(control, async (signal) => {
+    const response = await fetcher(url, {
+      headers: { "User-Agent": userAgent, Accept: "text/html,application/xhtml+xml,application/json,text/plain,application/xml,text/xml,*/*" }
+    }, { ...control, signal });
+    const html = await readBoundedBody(response, MAX_SCAN_HTML_BYTES, control.probeTimeoutMs ? signal : void 0);
+    return describePageResponse(response, html, url);
+  });
+}
+async function capture(url, capturePage, control) {
+  try {
+    return { page: await withProbe(control, () => capturePage(url)), reason: null };
+  } catch (error) {
+    rethrowControl(error, control);
+    return { page: null, reason: error instanceof WebsiteTargetScopeError ? error.message : "\u8BFB\u53D6\u5931\u8D25\u3001\u8D85\u65F6\u6216\u54CD\u5E94\u8D85\u8FC7\u9650\u5236" };
+  }
+}
+function declaredSitemap(robots, fallback) {
+  if (!robots.page || robots.page.status < 200 || robots.page.status >= 300) return fallback;
+  for (const line of robots.page.html.split("\n")) {
+    const colon = line.indexOf(":");
+    if (colon < 0 || line.slice(0, colon).trim().toLowerCase() !== "sitemap") continue;
+    try {
+      const value = new URL(line.slice(colon + 1).trim(), fallback);
+      if (["http:", "https:"].includes(value.protocol)) return value.href;
+    } catch {
+    }
+  }
+  return fallback;
+}
+function sameSite(first, second) {
+  const normalize = (value) => new URL(value).hostname.toLowerCase().replace(/^www\./, "");
+  return normalize(first) === normalize(second);
+}
+function selectExtraPages(homepage) {
+  const candidates = [];
+  for (const match of homepage.html.matchAll(/<a\b[^>]{0,500}href=["']([^"']{1,2000})["'][^>]{0,500}>([\s\S]{0,200}?)<\/a>/gi)) {
+    try {
+      const url = new URL(match[1], homepage.finalUrl);
+      if (!["http:", "https:"].includes(url.protocol) || !sameSite(url.href, homepage.finalUrl)) continue;
+      url.hash = "";
+      const text = `${match[1]} ${match[2].replace(/<[^>]{1,500}>/g, " ")}`;
+      const kind = /关于|about/i.test(text) ? "about" : /联系|contact/i.test(text) ? "contact" : /pricing|price|plans?|报价|价格|套餐|收费/i.test(text) ? "pricing" : /faq|help|常见问题|问答/i.test(text) ? "faq" : /docs?|methodology|guide|方法论|文档/i.test(text) ? "docs" : /compare|vs|对比/i.test(text) ? "compare" : /新闻|资讯|博客|文章|blog|news|article/i.test(text) ? "article" : null;
+      if (!kind || url.href === homepage.finalUrl) continue;
+      const priorityMap = {
+        about: 0,
+        contact: 1,
+        pricing: 2,
+        faq: 3,
+        docs: 4,
+        compare: 5,
+        article: 6
+      };
+      if (!candidates.some((candidate) => candidate.url === url.href)) {
+        candidates.push({ url: url.href, kind, priority: priorityMap[kind] });
+      }
+    } catch {
+    }
+  }
+  const sorted = candidates.sort((a, b) => a.priority - b.priority);
+  const picked = [];
+  const seenKinds = /* @__PURE__ */ new Set();
+  for (const item of sorted) {
+    if (picked.length >= EXTRA_PAGE_LIMIT) break;
+    if (!seenKinds.has(item.kind)) {
+      seenKinds.add(item.kind);
+      picked.push({ url: item.url, kind: item.kind });
+    }
+  }
+  for (const item of sorted) {
+    if (picked.length >= EXTRA_PAGE_LIMIT) break;
+    if (!picked.some((p) => p.url === item.url)) picked.push({ url: item.url, kind: item.kind });
+  }
+  return picked;
+}
+function selectResources(homepage) {
+  const urls = [];
+  const add = (raw) => {
+    if (!raw) return;
+    try {
+      const url = new URL(raw, homepage.finalUrl);
+      if (["http:", "https:"].includes(url.protocol) && !urls.includes(url.href)) urls.push(url.href);
+    } catch {
+    }
+  };
+  for (const match of homepage.html.matchAll(/<script\b[^>]{0,500}src=["']([^"']{1,2000})["'][^>]{0,500}>/gi)) add(match[1]);
+  for (const match of homepage.html.matchAll(/<link\b[^>]{0,500}href=["']([^"']{1,2000})["'][^>]{0,500}>/gi)) {
+    if (/rel=["'][^"']{0,100}stylesheet/i.test(match[0])) add(match[1]);
+  }
+  for (const match of homepage.html.matchAll(/<img\b[^>]{0,500}src=["']([^"']{1,2000})["'][^>]{0,500}>/gi)) add(match[1]);
+  return urls.slice(0, RESOURCE_LIMIT);
+}
+async function probeCrawler(url, probe, capturePage, control) {
+  const base = { agent: probe.agent, label: probe.label };
+  try {
+    const page = await withProbe(control, () => capturePage(url, probe.userAgent));
+    return { ...base, status: page.status, challenge: isSourceAccessChallenge(page.html), textLength: extractBodyText(page.html).trim().length, offsite: false, reason: null };
+  } catch (error) {
+    control.signal?.throwIfAborted();
+    const offsite = error instanceof WebsiteTargetScopeError || isApiError(error) && [400, 403].includes(error.status);
+    return { ...base, status: null, challenge: false, textLength: null, offsite, reason: offsite ? "\u88AB\u8DF3\u8F6C\u5230\u7AD9\u5916\u6216\u4E0D\u5B89\u5168\u5730\u5740" : "\u8BFB\u53D6\u5931\u8D25\u6216\u8D85\u65F6" };
+  }
+}
+async function probeCrawlers(url, capturePage, control) {
+  const results = new Array(AI_CRAWLER_PROBES.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < AI_CRAWLER_PROBES.length) {
+      const index = next++;
+      results[index] = await probeCrawler(url, AI_CRAWLER_PROBES[index], capturePage, control);
+    }
+  };
+  await Promise.all(Array.from({ length: CRAWLER_PROBE_CONCURRENCY }, worker));
+  return results;
+}
+function selectLlmsLinks(llms) {
+  if (!llms.page || llms.page.status < 200 || llms.page.status >= 300 || llms.page.html.trimStart().startsWith("<")) return { total: 0, offsite: 0, urls: [] };
+  const seen = /* @__PURE__ */ new Set();
+  let offsite = 0;
+  for (const match of llms.page.html.matchAll(/\[[^\]\n]{0,200}\]\(\s*<?([^)\s>]{1,2000})>?(?:\s+"[^"\n]{0,200}")?\s*\)/g)) {
+    try {
+      const url = new URL(match[1], llms.page.finalUrl);
+      if (!["http:", "https:"].includes(url.protocol)) continue;
+      url.hash = "";
+      if (seen.has(url.href)) continue;
+      seen.add(url.href);
+      if (!sameSite(url.href, llms.page.finalUrl)) offsite++;
+    } catch {
+    }
+  }
+  const urls = [...seen].filter((url) => sameSite(url, llms.page.finalUrl));
+  return { total: seen.size, offsite, urls: urls.slice(0, LLMS_LINK_LIMIT) };
+}
+async function inspectResource(url, control) {
+  try {
+    let response = await fetchProbe(url, { method: "HEAD", headers: { "User-Agent": OWN_USER_AGENT } }, control);
+    if ([405, 501].includes(response.status)) {
+      await response.body?.cancel();
+      response = await fetchProbe(url, { headers: { "User-Agent": OWN_USER_AGENT, Range: "bytes=0-0" } }, control);
+    }
+    await response.body?.cancel();
+    return { url, status: response.status, reason: null };
+  } catch (error) {
+    rethrowControl(error, control);
+    return { url, status: null, reason: "\u8BFB\u53D6\u5931\u8D25\u6216\u8D85\u65F6" };
+  }
+}
+var RSA_FALLBACK_CIPHERS = "ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:AES128-GCM-SHA256:AES256-GCM-SHA384:RSA";
+function probeTls12RsaFallback(host, port, signal) {
+  if (signal?.aborted) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+      socket.destroy();
+      resolve(value);
+    };
+    const abort = () => finish(null);
+    const socket = connectTls({
+      host,
+      port,
+      servername: host,
+      rejectUnauthorized: true,
+      minVersion: "TLSv1.2",
+      maxVersion: "TLSv1.2",
+      ciphers: RSA_FALLBACK_CIPHERS,
+      timeout: RSA_FALLBACK_TIMEOUT_MS
+    });
+    const timer = setTimeout(() => finish(null), RSA_FALLBACK_TIMEOUT_MS);
+    signal?.addEventListener("abort", abort, { once: true });
+    socket.once("secureConnect", () => {
+      if (!socket.authorized) return finish(false);
+      const peer = socket.getPeerCertificate(true);
+      const cipher = socket.getCipher();
+      const keyType = classifyTlsKeyType({
+        cipherName: cipher?.name ?? null,
+        asn1Curve: peer?.asn1Curve ?? null,
+        nistCurve: peer?.nistCurve ?? null,
+        modulus: peer?.modulus ?? null,
+        bits: typeof peer?.bits === "number" ? peer.bits : null
+      });
+      finish(keyType === "rsa");
+    });
+    socket.once("timeout", () => finish(null));
+    socket.once("error", (error) => {
+      const code = String(error.code ?? "");
+      const msg = String(error.message ?? "");
+      const handshakeRejected = /HANDSHAKE_FAILURE|NO_SHARED_CIPHER|ALERT_HANDSHAKE|UNSUPPORTED_PROTOCOL|PROTOCOL_VERSION|WRONG_VERSION|EPROTO/i.test(`${code} ${msg}`);
+      finish(handshakeRejected ? false : null);
+    });
+  });
+}
+async function inspectWebsiteCertificate(urlString, { signal, assertActive, assertTarget } = {}) {
+  signal?.throwIfAborted();
+  if (assertTarget) assertTarget(new URL(urlString));
+  const url = await validateUrl(urlString);
+  await assertActive?.();
+  signal?.throwIfAborted();
+  if (url.protocol !== "https:") return { status: "unknown", validTo: null, reason: "\u975E HTTPS \u5730\u5740" };
+  const host = url.hostname;
+  const port = Number(url.port || 443);
+  const primary = await new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener("abort", abort);
+      socket.destroy();
+      resolve(value);
+    };
+    const abort = () => finish({ status: "unknown", validTo: null, reason: "\u8BC1\u4E66\u68C0\u67E5\u5DF2\u505C\u6B62" });
+    const socket = connectTls({
+      host,
+      port,
+      servername: host,
+      rejectUnauthorized: true,
+      timeout: PAGE_TIMEOUT_MS
+    });
+    signal?.addEventListener("abort", abort, { once: true });
+    socket.once("secureConnect", () => {
+      if (!socket.authorized) return finish({ status: "invalid", validTo: null, reason: "\u8BC1\u4E66\u6821\u9A8C\u672A\u901A\u8FC7" });
+      const certificate = socket.getPeerCertificate(true);
+      const cipher = socket.getCipher();
+      const protocol = socket.getProtocol();
+      const keyType = classifyTlsKeyType({
+        cipherName: cipher?.name ?? null,
+        asn1Curve: certificate?.asn1Curve ?? null,
+        nistCurve: certificate?.nistCurve ?? null,
+        modulus: certificate?.modulus ?? null,
+        bits: typeof certificate?.bits === "number" ? certificate.bits : null
+      });
+      finish({
+        status: "valid",
+        validTo: typeof certificate.valid_to === "string" ? certificate.valid_to : null,
+        reason: null,
+        keyType,
+        bits: typeof certificate.bits === "number" ? certificate.bits : null,
+        curve: certificate.nistCurve || certificate.asn1Curve || null,
+        issuerCn: certificate.issuer?.CN ?? null,
+        cipherName: cipher?.name ?? null,
+        protocol: protocol ?? null
+      });
+    });
+    socket.once("timeout", () => finish({ status: "unknown", validTo: null, reason: "\u8BC1\u4E66\u8FDE\u63A5\u8D85\u65F6" }));
+    socket.once("error", (error) => {
+      const code = String(error.code ?? "");
+      const certificateError = /CERT|TLS|SSL|UNABLE_TO|SELF_SIGNED|EXPIRED/i.test(code);
+      finish({ status: certificateError ? "invalid" : "unknown", validTo: null, reason: certificateError ? "\u8BC1\u4E66\u6821\u9A8C\u672A\u901A\u8FC7" : "\u8BC1\u4E66\u8FDE\u63A5\u5931\u8D25" });
+    });
+  });
+  if (primary.status === "valid" && primary.keyType === "ecdsa" && !signal?.aborted) {
+    const rsaFallbackSupported = await probeTls12RsaFallback(host, port, signal);
+    return { ...primary, rsaFallbackSupported };
+  }
+  return primary;
+}
+function selectBaiduVerifyFileUrls(homepage, origin) {
+  if (!homepage) return [];
+  const doc = inspectHtmlDocument(homepage.html);
+  const codes = extractBaiduVerifyCodes(doc);
+  if (codes.length < 2) return [];
+  const urls = [];
+  for (const code of codes) {
+    if (!BAIDU_VERIFY_CODE_RE.test(code)) continue;
+    urls.push(`${origin}/baidu_verify_${code}.html`);
+    if (urls.length >= BAIDU_VERIFY_FILE_LIMIT) break;
+  }
+  return urls;
+}
+async function collectWebsiteCheckSnapshot(requestedUrl, deps = {}) {
+  const { signal, assertActive } = deps;
+  signal?.throwIfAborted();
+  const stopped = (homepage2, certificate2) => ({
+    requestedUrl,
+    homepage: homepage2,
+    robots: homepage2,
+    sitemap: homepage2,
+    llms: homepage2,
+    aiPlugin: homepage2,
+    aiSummary: { page: null, reason: "\u5DF2\u7531 MCP Server Card \u63A2\u6D4B\u66FF\u4EE3" },
+    mcpServerCard: homepage2,
+    extraPages: [],
+    resources: [],
+    certificate: certificate2
+  });
+  try {
+    await (deps.validate ?? validateUrl)(requestedUrl);
+  } catch (error) {
+    if (!deps.assertTarget || !isApiError(error) || ![400, 403].includes(error.status)) throw error;
+    signal?.throwIfAborted();
+    return stopped({ page: null, reason: WEBSITE_TARGET_UNAVAILABLE }, { status: "unknown", validTo: null, reason: WEBSITE_TARGET_UNAVAILABLE });
+  }
+  const checkLease = async () => {
+    await assertActive?.();
+    signal?.throwIfAborted();
+  };
+  await checkLease();
+  const capturePage = deps.capture ?? ((url, userAgent) => captureWebsiteCheckPage(url, deps, fetchProbe, userAgent));
+  const certificate = deps.certificate ?? ((url) => withProbe(deps, (signal2) => inspectWebsiteCertificate(url, { ...deps, signal: signal2 })));
+  const resourceInspector = deps.resource ?? ((url) => withProbe(deps, (signal2) => inspectResource(url, { ...deps, signal: signal2 })));
+  const linkInspector = deps.link ?? resourceInspector;
+  const [homepage, certificateResult] = await Promise.all([
+    capture(requestedUrl, capturePage, deps),
+    withProbe(deps, () => certificate(requestedUrl)).catch((error) => {
+      rethrowControl(error, deps);
+      return { status: "unknown", validTo: null, reason: "\u8BC1\u4E66\u68C0\u67E5\u5931\u8D25" };
+    })
+  ]);
+  await checkLease();
+  if (homepage.reason === WEBSITE_TARGET_OUTSIDE) {
+    return stopped(homepage, certificateResult);
+  }
+  const pending = { page: null, reason: "\u68C0\u67E5\u5C1A\u672A\u5B8C\u6210" };
+  const selectableHome = homepage.page && homepage.page.status >= 200 && homepage.page.status < 300 ? homepage.page : null;
+  const partial = {
+    ...stopped(pending, certificateResult),
+    homepage,
+    extraPages: selectableHome ? selectExtraPages(selectableHome).map((link) => ({ ...pending, kind: link.kind })) : [],
+    resources: selectableHome ? selectResources(selectableHome).map((url) => ({ url, status: null, reason: pending.reason })) : []
+  };
+  deps.onSnapshot?.(partial);
+  const baseUrl = homepage.page?.finalUrl ?? requestedUrl;
+  const origin = new URL(baseUrl).origin;
+  const probeHome = selectableHome && !isSourceAccessChallenge(selectableHome.html) ? selectableHome : null;
+  const [robots, llms, aiPlugin, mcpServerCard, crawlerProbes] = await Promise.all([
+    capture(`${origin}/robots.txt`, capturePage, deps),
+    capture(`${origin}/llms.txt`, capturePage, deps),
+    capture(`${origin}/.well-known/ai-plugin.json`, capturePage, deps),
+    capture(`${origin}/.well-known/mcp/server-card.json`, capturePage, deps),
+    probeHome ? probeCrawlers(probeHome.finalUrl, capturePage, deps) : Promise.resolve(void 0)
+  ]);
+  const aiSummary = { page: null, reason: "\u5DF2\u7531 MCP Server Card \u63A2\u6D4B\u66FF\u4EE3" };
+  await checkLease();
+  deps.onSnapshot?.({ ...partial, robots, llms, aiPlugin, aiSummary, mcpServerCard, ...crawlerProbes ? { crawlerProbes } : {} });
+  const sitemapUrl = declaredSitemap(robots, `${origin}/sitemap.xml`);
+  const extraLinks = homepage.page && homepage.page.status >= 200 && homepage.page.status < 300 ? selectExtraPages(homepage.page) : [];
+  const resourceUrls = homepage.page && homepage.page.status >= 200 && homepage.page.status < 300 ? selectResources(homepage.page) : [];
+  const llmsLinkPlan = selectLlmsLinks(llms);
+  const baiduVerifyUrls = selectBaiduVerifyFileUrls(probeHome, origin);
+  const inspectSafely = (inspector) => (url) => withProbe(deps, () => inspector(url)).catch((error) => {
+    rethrowControl(error, deps);
+    return { url, status: null, reason: "\u8BFB\u53D6\u5931\u8D25\u6216\u8D85\u65F6" };
+  });
+  const [sitemap, extraPages, resources, llmsChecked, baiduVerifyFiles] = await Promise.all([
+    capture(sitemapUrl, capturePage, deps),
+    Promise.all(extraLinks.map(async (link) => ({ ...await capture(link.url, capturePage, deps), kind: link.kind }))),
+    Promise.all(resourceUrls.map(inspectSafely(resourceInspector))),
+    Promise.all(llmsLinkPlan.urls.map(inspectSafely(linkInspector))),
+    Promise.all(baiduVerifyUrls.map(inspectSafely(resourceInspector)))
+  ]);
+  await checkLease();
+  const llmsLinks = llmsLinkPlan.total ? { total: llmsLinkPlan.total, offsite: llmsLinkPlan.offsite, checked: llmsChecked } : void 0;
+  return {
+    requestedUrl,
+    homepage,
+    robots,
+    sitemap,
+    llms,
+    aiPlugin,
+    aiSummary,
+    mcpServerCard,
+    extraPages,
+    resources,
+    certificate: certificateResult,
+    ...crawlerProbes ? { crawlerProbes } : {},
+    ...llmsLinks ? { llmsLinks } : {},
+    ...baiduVerifyFiles.length ? { baiduVerifyFiles } : {}
+  };
+}
+
+// ../../apps/web/lib/key-social-hub/geo/website-check/contracts.ts
+var WEBSITE_CHECK_RULES_VERSION = "website-check-v1";
+var WEBSITE_CHECK_TOTAL = 32;
+var WEBSITE_CHECK_GROUPS = [
+  { key: "discovery", title: "\u53EF\u53D1\u73B0\u4E0E\u8BBF\u95EE" },
+  { key: "meta", title: "Meta \u4E0E Schema" },
+  { key: "content", title: "\u5185\u5BB9\u53EF\u8BFB\u4E0E\u53EF\u5F15\u7528" },
+  { key: "trust", title: "\u54C1\u724C\u4E0E\u4FE1\u4EFB" },
+  { key: "resources", title: "\u6E32\u67D3\u3001\u8D44\u6E90\u4E0E\u5B89\u5168\u7EBF\u7D22" },
+  { key: "freshness", title: "\u65B0\u9C9C\u5EA6\u4E0E\u5F52\u56E0" }
+];
+var WEBSITE_CHECK_DEFINITIONS = [
+  { key: "http_status", group: "discovery", title: "\u9996\u9875 HTTP \u53EF\u8FBE\u6027", impact: "\u9996\u9875\u6253\u4E0D\u5F00\uFF0C\u8BBF\u5BA2\u548C\u722C\u866B\u5C31\u770B\u4E0D\u5230\u7F51\u7AD9\u5185\u5BB9\uFF0C\u540E\u9762\u7684\u68C0\u67E5\u4E5F\u4F1A\u53D7\u5F71\u54CD\u3002", recommendation: "\u68C0\u67E5\u7F51\u7AD9\u662F\u5426\u6B63\u5E38\u8FD0\u884C\uFF0C\u4EE5\u53CA\u662F\u5426\u8BEF\u62E6\u4E86\u516C\u5F00\u8BBF\u95EE\uFF0C\u8BA9\u9996\u9875\u80FD\u591F\u6B63\u5E38\u6253\u5F00\u3002" },
+  { key: "final_url", group: "discovery", title: "\u6700\u7EC8 URL \u4E0E\u91CD\u5B9A\u5411", impact: "\u7F51\u5740\u8DF3\u8F6C\u5230\u6B63\u786E\u7684\u5B98\u7F51\u9875\u9762\uFF0C\u8BBF\u5BA2\u548C\u722C\u866B\u624D\u5BB9\u6613\u627E\u5230\u9700\u8981\u7684\u5185\u5BB9\u3002", recommendation: "\u8BA9\u65E7\u7F51\u5740\u548C\u5176\u4ED6\u5165\u53E3\u81EA\u52A8\u8DF3\u8F6C\u5230\u6B63\u5F0F\u5B98\u7F51\u5730\u5740\u3002" },
+  { key: "https", group: "discovery", title: "HTTPS \u542F\u7528", impact: "HTTPS \u53EF\u4EE5\u4FDD\u62A4\u8BBF\u5BA2\u4E0E\u7F51\u7AD9\u4E4B\u95F4\u4F20\u8F93\u7684\u4FE1\u606F\u3002", recommendation: "\u4E3A\u6B63\u5F0F\u5B98\u7F51\u542F\u7528 HTTPS\uFF0C\u5E76\u628A HTTP \u5730\u5740\u81EA\u52A8\u8DF3\u8F6C\u8FC7\u53BB\u3002" },
+  { key: "robots_read", group: "discovery", title: "robots.txt \u53EF\u8BFB\u53D6", impact: "robots.txt \u7528\u6765\u544A\u8BC9\u722C\u866B\uFF0C\u7F51\u7AD9\u54EA\u4E9B\u5730\u65B9\u5141\u8BB8\u8BBF\u95EE\u3001\u54EA\u4E9B\u5730\u65B9\u4E0D\u5141\u8BB8\u3002", recommendation: "\u6309\u81EA\u5DF1\u7684\u5F00\u653E\u653F\u7B56\u8BBE\u7F6E robots.txt\uFF0C\u5E76\u68C0\u67E5\u5185\u5BB9\u662F\u5426\u6B63\u786E\uFF1B\u6CA1\u6709\u8FD9\u4E2A\u6587\u4EF6\u4E0D\u4E00\u5B9A\u662F\u95EE\u9898\u3002" },
+  { key: "ai_crawlers", group: "discovery", title: "AI \u722C\u866B\u89C4\u5219\u4E0E\u5B9E\u9645\u8BBF\u95EE", impact: "\u7F51\u7AD9\u660E\u786E\u7981\u6B62\u67D0\u7C7B AI \u722C\u866B\uFF0C\u6216\u9632\u706B\u5899\u3001CDN \u6309\u8EAB\u4EFD\u628A AI \u722C\u866B\u6321\u5728\u95E8\u5916\uFF0C\u5B83\u5C31\u8BFB\u4E0D\u5230\u516C\u5F00\u5185\u5BB9\uFF1B\u540E\u4E00\u79CD\u60C5\u51B5\u7528\u6D4F\u89C8\u5668\u770B\u4E00\u5207\u6B63\u5E38\uFF0C\u5F88\u96BE\u5BDF\u89C9\u3002", recommendation: "\u5148\u5206\u6E05\u54EA\u4E9B\u89C4\u5219\u7528\u4E8E\u641C\u7D22\u3001\u7528\u6237\u8BBF\u95EE\u6216\u6A21\u578B\u8BAD\u7EC3\uFF0C\u518D\u5F00\u653E\u786E\u5B9E\u9700\u8981\u5F00\u653E\u7684\u90E8\u5206\uFF1B\u5B9E\u9645\u8BBF\u95EE\u88AB\u62E6\u65F6\uFF0C\u68C0\u67E5\u9632\u706B\u5899\u6216 CDN \u7684\u673A\u5668\u4EBA\u62E6\u622A\u8BBE\u7F6E\u3002\u672C\u9879\u6309\u4E3B\u6D41 AI \u722C\u866B\u7684\u8EAB\u4EFD\u6807\u8BC6\u6A21\u62DF\u8BBF\u95EE\u9996\u9875\uFF0C\u90E8\u5206\u9632\u706B\u5899\u8FD8\u4F1A\u6838\u9A8C\u6765\u6E90 IP\uFF0C\u771F\u5B9E\u722C\u866B\u7684\u7ED3\u679C\u53EF\u80FD\u4E0D\u540C\u3002" },
+  { key: "sitemap", group: "discovery", title: "sitemap \u4E0E\u9996\u9875\u6536\u5F55", impact: "\u7AD9\u70B9\u5730\u56FE\u50CF\u4E00\u4EFD\u9875\u9762\u76EE\u5F55\uFF0C\u80FD\u5E2E\u52A9\u722C\u866B\u627E\u5230\u7F51\u7AD9\u5185\u5BB9\u3002", recommendation: "\u63D0\u4F9B\u80FD\u591F\u6B63\u5E38\u8BFB\u53D6\u7684\u7AD9\u70B9\u5730\u56FE\uFF0C\u5E76\u786E\u8BA4\u5176\u4E2D\u5305\u542B\u6B63\u5F0F\u9996\u9875\u5730\u5740\u3002" },
+  { key: "llms", group: "discovery", title: "llms.txt", impact: "llms.txt \u662F\u4E00\u79CD\u8F83\u65B0\u7684\u5185\u5BB9\u76EE\u5F55\u683C\u5F0F\uFF0C\u6CA1\u6709\u5B83\u4E5F\u4E0D\u4EE3\u8868 AI \u65E0\u6CD5\u8BFB\u53D6\u6216\u6536\u5F55\u7F51\u7AD9\u3002", recommendation: "\u6709\u7CBE\u529B\u957F\u671F\u7EF4\u62A4\u65F6\uFF0C\u53EF\u4EE5\u6574\u7406\u6838\u5FC3\u9875\u9762\u94FE\u63A5\u548C\u7B80\u77ED\u4ECB\u7ECD\uFF0C\u5E76\u4FDD\u8BC1\u5176\u4E2D\u7684\u94FE\u63A5\u90FD\u80FD\u6253\u5F00\uFF1B\u8FD9\u9879\u4E0D\u662F\u5FC5\u6539\u9879\uFF0C\u4F46\u5DF2\u7ECF\u63D0\u4F9B\u7684\u8BDD\uFF0C\u6B7B\u94FE\u4F1A\u628A AI \u5F15\u5411\u6253\u4E0D\u5F00\u7684\u9875\u9762\u3002" },
+  { key: "ai_discovery", group: "discovery", title: "AI \u53D1\u73B0\u7AEF\u70B9", impact: "\u8FD9\u7C7B\u6587\u4EF6\u7528\u6765\u4ECB\u7ECD\u7F51\u7AD9\u63D0\u4F9B\u7ED9 AI \u7684\u80FD\u529B\uFF0C\u6CA1\u6709\u5B83\u4E5F\u4E0D\u5F71\u54CD\u666E\u901A\u7F51\u9875\u7684\u8BFB\u53D6\u3002", recommendation: "\u53EA\u6709\u7F51\u7AD9\u786E\u5B9E\u63D0\u4F9B\u76F8\u5173\u80FD\u529B\u3001\u4E5F\u6709\u4EBA\u7EF4\u62A4\u65F6\u518D\u6DFB\u52A0\uFF1B\u8FD9\u9879\u4E0D\u662F\u5FC5\u6539\u9879\u3002" },
+  { key: "title", group: "meta", title: "\u9875\u9762 title", impact: "\u9875\u9762\u6807\u9898\u80FD\u8BA9\u8BFB\u8005\u548C\u722C\u866B\u5FEB\u901F\u77E5\u9053\uFF0C\u8FD9\u4E2A\u9875\u9762\u4E3B\u8981\u8BB2\u4EC0\u4E48\u3002", recommendation: "\u7ED9\u9996\u9875\u5199\u4E00\u4E2A\u7B80\u77ED\u51C6\u786E\u7684\u6807\u9898\uFF0C\u8BF4\u660E\u6838\u5FC3\u4E1A\u52A1\uFF0C\u5E76\u4E0E\u5176\u4ED6\u9875\u9762\u533A\u5206\u5F00\u3002" },
+  { key: "description", group: "meta", title: "Meta description", impact: "\u9875\u9762\u6458\u8981\u80FD\u5E2E\u52A9\u8BFB\u8005\u548C\u7A0B\u5E8F\u5FEB\u901F\u4E86\u89E3\u9996\u9875\u5185\u5BB9\u3002", recommendation: "\u8865\u5145\u4E00\u6BB5\u7B80\u77ED\u4ECB\u7ECD\uFF0C\u5185\u5BB9\u8981\u4E0E\u9996\u9875\u5B9E\u9645\u5C55\u793A\u7684\u4FE1\u606F\u4E00\u81F4\u3002" },
+  { key: "canonical", group: "meta", title: "Canonical \u89C4\u8303\u5730\u5740", impact: "\u540C\u4E00\u5185\u5BB9\u6709\u591A\u4E2A\u7F51\u5740\u65F6\uFF0C\u9700\u8981\u8BF4\u660E\u4EE5\u54EA\u4E2A\u4E3A\u51C6\uFF0C\u907F\u514D\u8BA9\u4EBA\u548C\u7A0B\u5E8F\u6DF7\u6DC6\u3002", recommendation: "\u5982\u9700\u8BBE\u7F6E\u9996\u9009\u7F51\u5740\uFF0C\u8BF7\u6307\u5411\u6709\u5B9E\u9645\u5185\u5BB9\u7684\u6B63\u5F0F\u9875\u9762\uFF1B\u6CA1\u6709\u591A\u4E2A\u7248\u672C\u65F6\uFF0C\u6309\u7F51\u7AD9\u5B9E\u9645\u60C5\u51B5\u8BBE\u7F6E\u3002" },
+  { key: "indexing", group: "meta", title: "\u9875\u9762\u7D22\u5F15\u6307\u4EE4", impact: "\u9875\u9762\u5982\u679C\u8BBE\u7F6E\u4E86 noindex\uFF0C\u9075\u5B88\u8FD9\u6761\u89C4\u5219\u7684\u641C\u7D22\u5F15\u64CE\u5C31\u4E0D\u4F1A\u628A\u5B83\u6536\u5F55\u8FDB\u641C\u7D22\u7ED3\u679C\u3002", recommendation: "\u5148\u786E\u8BA4\u9996\u9875\u662F\u5426\u5E0C\u671B\u51FA\u73B0\u5728\u641C\u7D22\u7ED3\u679C\u4E2D\uFF0C\u518D\u51B3\u5B9A\u662F\u5426\u4FDD\u7559 noindex\u3002" },
+  { key: "open_graph", group: "meta", title: "Open Graph", impact: "\u522B\u4EBA\u5206\u4EAB\u7F51\u7AD9\u94FE\u63A5\u65F6\uFF0C\u8FD9\u4E9B\u4FE1\u606F\u4F1A\u5F71\u54CD\u9884\u89C8\u91CC\u663E\u793A\u7684\u6807\u9898\u548C\u7B80\u4ECB\u3002", recommendation: "\u8865\u9F50\u5206\u4EAB\u9884\u89C8\u7684\u6807\u9898\u548C\u7B80\u4ECB\uFF0C\u5E76\u6309\u9700\u8981\u8BBE\u7F6E\u56FE\u7247\u548C\u7F51\u5740\uFF0C\u5185\u5BB9\u8981\u4E0E\u9875\u9762\u4E00\u81F4\u3002" },
+  { key: "language", group: "meta", title: "\u8BED\u8A00\u4E0E\u591A\u8BED\u8A00\u58F0\u660E", impact: "\u6807\u6E05\u9875\u9762\u8BED\u8A00\uFF0C\u53EF\u4EE5\u5E2E\u52A9\u6D4F\u89C8\u5668\u548C\u641C\u7D22\u5F15\u64CE\u7406\u89E3\u5185\u5BB9\uFF1B\u591A\u8BED\u8A00\u7F51\u7AD9\u8FD8\u9700\u8981\u8BF4\u660E\u5404\u7248\u672C\u4E4B\u95F4\u7684\u5173\u7CFB\u3002", recommendation: "\u8BBE\u7F6E\u6B63\u786E\u7684\u9875\u9762\u8BED\u8A00\uFF1B\u53EA\u6709\u786E\u5B9E\u5B58\u5728\u5176\u4ED6\u8BED\u8A00\u7248\u672C\u65F6\uFF0C\u518D\u6DFB\u52A0\u5BF9\u5E94\u5173\u7CFB\u3002" },
+  { key: "json_ld", group: "meta", title: "JSON-LD \u4E0E Schema \u7C7B\u578B", impact: "\u628A\u7F51\u7AD9\u548C\u4F01\u4E1A\u8D44\u6599\u5199\u6210\u7A0B\u5E8F\u80FD\u8BFB\u61C2\u7684\u683C\u5F0F\uFF0C\u53EF\u4EE5\u5E2E\u52A9\u7A0B\u5E8F\u5F04\u6E05\u7F51\u7AD9\u7531\u8C01\u8FD0\u8425\u3001\u9875\u9762\u4ECB\u7ECD\u4EC0\u4E48\u3002", recommendation: "\u8BF7\u7F51\u7AD9\u7EF4\u62A4\u4EBA\u5458\u628A\u9875\u9762\u4E0A\u5DF2\u6709\u7684\u4FE1\u606F\u6574\u7406\u6210\u7A0B\u5E8F\u80FD\u8BC6\u522B\u7684\u683C\u5F0F\uFF0C\u4E0D\u8981\u7F16\u9020\u8D44\u8D28\u3001\u8BC4\u4EF7\u6216\u4F01\u4E1A\u8D44\u6599\u3002" },
+  { key: "body_text", group: "content", title: "\u521D\u59CB HTML \u6B63\u6587", impact: "\u6709\u4E9B\u722C\u866B\u4E0D\u4F1A\u8FD0\u884C\u7F51\u9875\u811A\u672C\uFF0C\u53EA\u80FD\u770B\u5230\u7F51\u7AD9\u6700\u5148\u8FD4\u56DE\u7684\u5185\u5BB9\u3002", recommendation: "\u8BA9\u7F51\u7AD9\u6700\u5148\u8FD4\u56DE\u7684\u9875\u9762\u4E2D\uFF0C\u5C31\u5305\u542B\u54C1\u724C\u4ECB\u7ECD\u3001\u6838\u5FC3\u4EA7\u54C1\u548C\u9002\u7528\u4EBA\u7FA4\u3002" },
+  { key: "h1", group: "content", title: "H1 \u4E3B\u6807\u9898", impact: "\u6E05\u6670\u7684\u4E3B\u6807\u9898\u80FD\u8BA9\u8BFB\u8005\u548C\u722C\u866B\u8FC5\u901F\u77E5\u9053\u9996\u9875\u7684\u91CD\u70B9\u3002", recommendation: "\u7ED9\u9996\u9875\u8BBE\u7F6E\u4E00\u4E2A\u80FD\u8BF4\u660E\u6838\u5FC3\u4E1A\u52A1\u7684\u4E3B\u6807\u9898\u3002" },
+  { key: "heading_hierarchy", group: "content", title: "\u6807\u9898\u5C42\u7EA7", impact: "\u6807\u9898\u5C42\u6B21\u6E05\u695A\uFF0C\u8BFB\u8005\u548C\u722C\u866B\u5C31\u66F4\u5BB9\u6613\u770B\u61C2\u5404\u90E8\u5206\u5185\u5BB9\u7684\u5173\u7CFB\u3002", recommendation: "\u6309\u5185\u5BB9\u5173\u7CFB\u5B89\u6392\u4E3B\u6807\u9898\u3001\u5C0F\u6807\u9898\u548C\u66F4\u4E0B\u4E00\u7EA7\u6807\u9898\uFF0C\u4E0D\u8981\u53EA\u4E3A\u4E86\u5B57\u53F7\u597D\u770B\u800C\u8DF3\u7EA7\u3002" },
+  { key: "qa_structure", group: "content", title: "\u95EE\u7B54\u4E0E\u5217\u8868\u7ED3\u6784", impact: "\u95EE\u7B54\u3001\u5217\u8868\u548C\u6E05\u695A\u7684\u5C0F\u8282\uFF0C\u80FD\u8BA9\u4EBA\u66F4\u5FEB\u627E\u5230\u9700\u8981\u7684\u4FE1\u606F\u3002", recommendation: "\u628A\u9002\u5408\u7684\u5185\u5BB9\u6574\u7406\u6210\u5E38\u89C1\u95EE\u9898\u3001\u8981\u70B9\u5217\u8868\u6216\u72EC\u7ACB\u5C0F\u8282\uFF0C\u4E0D\u8981\u4E3A\u4E86\u5F62\u5F0F\u786C\u51D1\u95EE\u7B54\u3002" },
+  { key: "facts", group: "content", title: "\u5177\u4F53\u4E8B\u5B9E\u4E0E\u6570\u636E", impact: "\u5177\u4F53\u3001\u80FD\u6838\u5B9E\u7684\u4FE1\u606F\uFF0C\u6BD4\u7B3C\u7EDF\u7684\u5BA3\u4F20\u66F4\u5BB9\u6613\u8BA9\u4EBA\u7406\u89E3\u548C\u5F15\u7528\u3002", recommendation: "\u8865\u5145\u771F\u5B9E\u7684\u53C2\u6570\u3001\u65E5\u671F\u3001\u6807\u51C6\u3001\u4EF7\u683C\u7B49\u4FE1\u606F\uFF0C\u4E0D\u8981\u7F16\u9020\u6570\u636E\u3002" },
+  { key: "source_links", group: "content", title: "\u5916\u90E8\u6765\u6E90\u4E0E\u5F15\u7528\u94FE\u63A5", impact: "\u91CD\u8981\u8BF4\u6CD5\u9644\u4E0A\u6765\u6E90\uFF0C\u8BFB\u8005\u5C31\u80FD\u7EE7\u7EED\u67E5\u8BC1\u3002", recommendation: "\u4E3A\u5173\u952E\u4E8B\u5B9E\u9644\u4E0A\u76F8\u5173\u3001\u771F\u5B9E\u4E14\u80FD\u591F\u6253\u5F00\u7684\u6765\u6E90\u94FE\u63A5\u3002" },
+  { key: "brand_consistency", group: "trust", title: "\u54C1\u724C\u540D\u79F0\u4E00\u81F4\u6027", impact: "\u7F51\u7AD9\u4E0D\u540C\u4F4D\u7F6E\u7684\u54C1\u724C\u540D\u79F0\u4E0D\u4E00\u81F4\uFF0C\u53EF\u80FD\u8BA9\u8BFB\u8005\u548C\u7A0B\u5E8F\u8BEF\u4EE5\u4E3A\u662F\u4E0D\u540C\u54C1\u724C\u3002", recommendation: "\u6838\u5BF9\u5206\u4EAB\u4FE1\u606F\u548C\u4F01\u4E1A\u8D44\u6599\u4E2D\u7684\u54C1\u724C\u540D\u79F0\uFF1B\u786E\u5C5E\u540C\u4E00\u54C1\u724C\u65F6\uFF0C\u5C3D\u91CF\u4FDD\u6301\u4E00\u81F4\u3002" },
+  { key: "organization", group: "trust", title: "Organization \u4E3B\u4F53\u4FE1\u606F", impact: "\u4F01\u4E1A\u6216\u54C1\u724C\u8D44\u6599\u80FD\u5E2E\u52A9\u8BBF\u5BA2\u548C\u7A0B\u5E8F\u4E86\u89E3\uFF0C\u8FD9\u4E2A\u7F51\u7AD9\u7531\u8C01\u8FD0\u8425\uFF0C\u5E76\u901A\u8FC7 sameAs \u5173\u8054\u5168\u7F51\u540C\u4E00\u4E3B\u4F53\u3002", recommendation: "\u8BF7\u7F51\u7AD9\u7EF4\u62A4\u4EBA\u5458\u8865\u9F50\u4F9B\u7A0B\u5E8F\u8BFB\u53D6\u7684 Organization \u4F01\u4E1A\u540D\u79F0\u4E0E sameAs \u5916\u90E8\u5B98\u65B9\u4E3B\u4F53\u94FE\u63A5\uFF08\u5982\u767E\u79D1\u3001\u77E5\u4E4E\u3001\u516C\u4F17\u53F7\u3001GitHub \u7B49\uFF09\uFF0C\u5185\u5BB9\u8981\u771F\u5B9E\u3002" },
+  { key: "about_contact", group: "trust", title: "\u5173\u4E8E\u6211\u4EEC\u4E0E\u8054\u7CFB\u65B9\u5F0F", impact: "\u6E05\u695A\u7684\u4E3B\u4F53\u4ECB\u7ECD\u548C\u8054\u7CFB\u65B9\u5F0F\uFF0C\u80FD\u8BA9\u8BBF\u5BA2\u6838\u5B9E\u7F51\u7AD9\u5F52\u5C5E\uFF0C\u4E5F\u65B9\u4FBF\u8054\u7CFB\u3002", recommendation: "\u63D0\u4F9B\u771F\u5B9E\u7684\u201C\u5173\u4E8E\u6211\u4EEC\u201D\u3001\u8054\u7CFB\u65B9\u5F0F\u6216\u4F01\u4E1A\u4ECB\u7ECD\u5165\u53E3\u3002" },
+  { key: "certificate", group: "trust", title: "HTTPS \u8BC1\u4E66", impact: "HTTPS \u8BC1\u4E66\u6709\u95EE\u9898\uFF0C\u53EF\u80FD\u5BFC\u81F4\u6D4F\u89C8\u5668\u63D0\u793A\u98CE\u9669\u6216\u65E0\u6CD5\u5EFA\u7ACB\u52A0\u5BC6\u8FDE\u63A5\u3002", recommendation: "\u68C0\u67E5\u8BC1\u4E66\u662F\u5426\u8FC7\u671F\u3001\u662F\u5426\u5339\u914D\u57DF\u540D\uFF0C\u4EE5\u53CA\u662F\u5426\u914D\u7F6E\u5B8C\u6574\uFF1B\u672C\u9879\u53EA\u53CD\u6620\u8FD9\u6B21\u8FDE\u63A5\u7684\u68C0\u67E5\u7ED3\u679C\u3002" },
+  { key: "js_dependency", group: "resources", title: "JS \u6E32\u67D3\u4F9D\u8D56", impact: "\u5982\u679C\u4E3B\u8981\u5185\u5BB9\u5FC5\u987B\u7B49\u6D4F\u89C8\u5668\u8FD0\u884C\u811A\u672C\u540E\u624D\u51FA\u73B0\uFF0C\u90E8\u5206\u722C\u866B\u53EF\u80FD\u53EA\u80FD\u770B\u5230\u7A7A\u9875\u9762\u3002", recommendation: "\u8BA9\u7F51\u7AD9\u76F4\u63A5\u8FD4\u56DE\u4E3B\u8981\u5185\u5BB9\uFF1B\u9700\u8981\u8DF3\u8F6C\u65F6\uFF0C\u4F18\u5148\u7531\u670D\u52A1\u5668\u5B8C\u6210\u8DF3\u8F6C\u3002" },
+  { key: "cdn_resources", group: "resources", title: "CDN \u4E0E\u5173\u952E\u8D44\u6E90\u62BD\u6837", impact: "\u811A\u672C\u3001\u6837\u5F0F\u6216\u56FE\u7247\u6253\u4E0D\u5F00\uFF0C\u9875\u9762\u5C31\u53EF\u80FD\u663E\u793A\u4E0D\u5B8C\u6574\u6216\u65E0\u6CD5\u6B63\u5E38\u4F7F\u7528\u3002", recommendation: "\u68C0\u67E5\u672C\u6B21\u8BFB\u53D6\u5931\u8D25\u7684\u6587\u4EF6\u53CA\u5176\u516C\u5F00\u8BBF\u95EE\u8BBE\u7F6E\uFF1B\u8FD9\u6B21\u62BD\u67E5\u4E0D\u80FD\u4EE3\u8868\u6240\u6709\u6587\u4EF6\u548C CDN \u8282\u70B9\u3002" },
+  { key: "image_alt", group: "resources", title: "\u56FE\u7247\u66FF\u4EE3\u6587\u672C", impact: "\u56FE\u7247\u7684\u6587\u5B57\u8BF4\u660E\u80FD\u5E2E\u52A9\u770B\u4E0D\u5230\u56FE\u7247\u7684\u4EBA\u548C\u7A0B\u5E8F\u7406\u89E3\u56FE\u7247\u5185\u5BB9\u3002", recommendation: "\u7ED9\u6709\u5B9E\u9645\u4FE1\u606F\u7684\u56FE\u7247\u8865\u5145\u51C6\u786E\u8BF4\u660E\uFF1B\u7EAF\u88C5\u9970\u56FE\u7247\u53EF\u4EE5\u4FDD\u7559\u7A7A\u8BF4\u660E\u3002" },
+  { key: "injection_clues", group: "resources", title: "\u53EF\u7591\u63D0\u793A\u6CE8\u5165\u6587\u672C\u7EBF\u7D22", impact: "\u7F51\u9875\u91CC\u5982\u679C\u6DF7\u5165\u201C\u5FFD\u7565\u4E4B\u524D\u6307\u4EE4\u201D\u7B49\u6587\u5B57\uFF0C\u81EA\u52A8\u8BFB\u53D6\u9875\u9762\u7684 AI \u53EF\u80FD\u8BEF\u628A\u5B83\u5F53\u4F5C\u8981\u6267\u884C\u7684\u547D\u4EE4\u3002", recommendation: "\u4EBA\u5DE5\u6838\u5BF9\u8FD9\u4E9B\u6587\u5B57\u662F\u5426\u5C5E\u4E8E\u6B63\u5E38\u4E1A\u52A1\u5185\u5BB9\uFF1B\u8FD9\u9879\u53EA\u68C0\u67E5\u90E8\u5206\u53EF\u7591\u7EBF\u7D22\uFF0C\u4E0D\u662F\u5B8C\u6574\u7684\u5B89\u5168\u8BC4\u4F30\u3002" },
+  { key: "author", group: "freshness", title: "\u4F5C\u8005\u4FE1\u606F", impact: "\u6807\u660E\u4F5C\u8005\u6216\u53D1\u5E03\u65B9\uFF0C\u80FD\u8BA9\u8BFB\u8005\u77E5\u9053\u5185\u5BB9\u6765\u81EA\u8C01\u3002", recommendation: "\u5728\u9002\u5408\u7684\u6587\u7AE0\u6216\u5185\u5BB9\u9875\uFF0C\u5C55\u793A\u771F\u5B9E\u4F5C\u8005\u6216\u53D1\u5E03\u5355\u4F4D\u3002" },
+  { key: "published_date", group: "freshness", title: "\u53D1\u5E03\u65E5\u671F", impact: "\u53D1\u5E03\u65E5\u671F\u80FD\u5E2E\u52A9\u8BFB\u8005\u5224\u65AD\uFF0C\u5185\u5BB9\u662F\u5728\u4EC0\u4E48\u65F6\u95F4\u80CC\u666F\u4E0B\u5199\u7684\u3002", recommendation: "\u4E3A\u6587\u7AE0\u548C\u6301\u7EED\u53D1\u5E03\u7684\u5185\u5BB9\u6807\u660E\u771F\u5B9E\u53D1\u5E03\u65E5\u671F\u3002" },
+  { key: "modified_date", group: "freshness", title: "\u4FEE\u6539\u65E5\u671F", impact: "\u4FEE\u6539\u65E5\u671F\u80FD\u5E2E\u52A9\u8BFB\u8005\u4E86\u89E3\uFF0C\u5185\u5BB9\u6700\u8FD1\u662F\u5426\u5F97\u5230\u7EF4\u62A4\u3002", recommendation: "\u5185\u5BB9\u786E\u5B9E\u66F4\u65B0\u540E\uFF0C\u518D\u540C\u6B65\u4FEE\u6539\u65E5\u671F\uFF0C\u4E0D\u8981\u53EA\u6539\u65E5\u671F\u6765\u663E\u5F97\u66F4\u65B0\u3002" }
+];
+function emptyWebsiteCheckCounts() {
+  return { pass: 0, issue: 0, info: 0, unknown: 0, not_applicable: 0 };
+}
+function countWebsiteCheckStatuses(checks) {
+  const counts = emptyWebsiteCheckCounts();
+  for (const check of checks) counts[check.status] += 1;
+  return counts;
+}
+function buildWebsiteCheckReport(input) {
+  if (input.checks.length !== WEBSITE_CHECK_TOTAL) throw new Error("WEBSITE_CHECK_ITEM_COUNT");
+  const keys = new Set(input.checks.map((check) => check.key));
+  if (keys.size !== WEBSITE_CHECK_TOTAL || WEBSITE_CHECK_DEFINITIONS.some((definition) => !keys.has(definition.key))) {
+    throw new Error("WEBSITE_CHECK_ITEM_REGISTRY");
+  }
+  return {
+    ...input,
+    rulesVersion: WEBSITE_CHECK_RULES_VERSION,
+    total: WEBSITE_CHECK_TOTAL,
+    scope: "\u9996\u9875\u3001robots.txt\u3001sitemap.xml\u3001llms.txt\u3001AI \u53D1\u73B0\u7AEF\u70B9\uFF0C\u4EE5\u53CA\u6700\u591A 4 \u4E2A\u540C\u7AD9\u9875\u9762\uFF08\u4F18\u5148\u8986\u76D6\u5173\u4E8E\u3001\u8054\u7CFB\u3001\u5B9A\u4EF7\u3001FAQ\u3001\u6587\u6863\u4E0E\u5BF9\u6BD4\u9875\uFF09\u548C 5 \u4E2A\u5173\u952E\u8D44\u6E90\u62BD\u6837\uFF1B\u53E6\u4EE5 6 \u4E2A\u4E3B\u6D41 AI \u722C\u866B\u8EAB\u4EFD\u8BBF\u95EE\u9996\u9875\uFF0C\u5E76\u62BD\u67E5 llms.txt \u4E2D\u6700\u591A 5 \u6761\u7AD9\u5185\u94FE\u63A5",
+    counts: countWebsiteCheckStatuses(input.checks),
+    groups: WEBSITE_CHECK_GROUPS.map((group) => ({
+      ...group,
+      total: input.checks.filter((check) => check.group === group.key).length,
+      counts: countWebsiteCheckStatuses(input.checks.filter((check) => check.group === group.key))
+    })),
+    ...input.supplementalChecks?.length ? { supplementalChecks: input.supplementalChecks } : {}
+  };
+}
+
 // ../../apps/web/lib/key-social-hub/geo-rules.ts
 var NEUTRAL_RISK_TERMS = [
   "\u95EE\u9898",
@@ -12371,6 +13190,15 @@ function scoreCitableFactByRule(text) {
 }
 
 // ../../apps/web/lib/key-social-hub/geo/website-check/rules.ts
+var EXTRA_PAGE_KIND_LABEL = {
+  about: "\u5173\u4E8E\u6211\u4EEC",
+  contact: "\u8054\u7CFB\u65B9\u5F0F",
+  article: "\u6587\u7AE0",
+  pricing: "\u4EF7\u683C",
+  faq: "\u5E38\u89C1\u95EE\u9898",
+  docs: "\u6587\u6863",
+  compare: "\u5BF9\u6BD4"
+};
 var CRAWLER_TEXT_BASELINE_MIN = 300;
 var CRAWLER_TEXT_MIN_RATIO = 0.3;
 function crawlerVerdict(probe, baselineTextLength) {
@@ -12429,14 +13257,28 @@ function findMarkdownAlternateLinks(doc) {
 function formatKb(bytes) {
   return (bytes / 1024).toFixed(1);
 }
+function hasNonEmptySchemaField(value) {
+  if (typeof value === "string") return value.trim().length > 0;
+  if (Array.isArray(value)) return value.some((item) => hasNonEmptySchemaField(item));
+  if (value && typeof value === "object") return Object.keys(value).length > 0;
+  return false;
+}
 function jsonLd(scripts, siteUrl) {
   const types = /* @__PURE__ */ new Set();
   const organizationNames = /* @__PURE__ */ new Set();
   const sameAsUrls = /* @__PURE__ */ new Set();
   const sameAsDomains = /* @__PURE__ */ new Set();
   const authors = /* @__PURE__ */ new Set();
+  const articleAuthorTypes = /* @__PURE__ */ new Set();
   const published = /* @__PURE__ */ new Set();
   const modified = /* @__PURE__ */ new Set();
+  const orgNodeIds = /* @__PURE__ */ new Set();
+  let hasOrganization = false;
+  let hasAddress = false;
+  let hasTelephone = false;
+  let hasFoundingDate = false;
+  let hasParentOrganization = false;
+  let hasArticleNode = false;
   let ownHost = "";
   if (siteUrl) {
     try {
@@ -12446,6 +13288,7 @@ function jsonLd(scripts, siteUrl) {
     }
   }
   let malformed = 0;
+  const parsedNodes = [];
   for (const scriptText of scripts.slice(0, 20)) {
     try {
       const parsed = JSON.parse(scriptText);
@@ -12460,13 +13303,20 @@ function jsonLd(scripts, siteUrl) {
       for (const node of nodes.slice(0, 60)) {
         if (!node || typeof node !== "object") continue;
         const row = node;
+        parsedNodes.push(row);
         const rowTypes = Array.isArray(row["@type"]) ? row["@type"] : [row["@type"]];
         for (const type of rowTypes) if (typeof type === "string") types.add(type);
         if (rowTypes.some((type) => ["Organization", "Corporation", "LocalBusiness"].includes(String(type)))) {
+          hasOrganization = true;
+          if (typeof row["@id"] === "string" && row["@id"].trim()) orgNodeIds.add(row["@id"].trim());
           for (const key of ["legalName", "name"]) {
             const value = row[key];
             if (typeof value === "string" && value.trim()) organizationNames.add(value.trim());
           }
+          if (hasNonEmptySchemaField(row.address)) hasAddress = true;
+          if (hasNonEmptySchemaField(row.telephone)) hasTelephone = true;
+          if (hasNonEmptySchemaField(row.foundingDate)) hasFoundingDate = true;
+          if (hasNonEmptySchemaField(row.parentOrganization)) hasParentOrganization = true;
           const rawSameAs = Array.isArray(row.sameAs) ? row.sameAs : typeof row.sameAs === "string" ? [row.sameAs] : [];
           for (const item of rawSameAs) {
             if (typeof item !== "string" || sameAsUrls.size >= 20) continue;
@@ -12481,19 +13331,69 @@ function jsonLd(scripts, siteUrl) {
             }
           }
         }
-        const author = row.author;
-        if (typeof author === "string") authors.add(author);
-        else if (author && typeof author === "object" && typeof author.name === "string") authors.add(String(author.name));
-        for (const [key, target] of [["datePublished", published], ["dateModified", modified]]) {
-          const value = row[key];
-          if (typeof value === "string" && value.trim()) target.add(value.trim());
-        }
       }
     } catch {
       malformed += 1;
     }
   }
-  return { types: [...types], organizationNames: [...organizationNames], sameAsUrls: [...sameAsUrls], sameAsDomains: [...sameAsDomains], malformed, authors: [...authors], published: [...published], modified: [...modified] };
+  for (const row of parsedNodes) {
+    const rowTypes = Array.isArray(row["@type"]) ? row["@type"] : [row["@type"]];
+    const isArticle = rowTypes.some((type) => ["Article", "BlogPosting", "NewsArticle", "TechArticle"].includes(String(type)));
+    if (isArticle) hasArticleNode = true;
+    const rawAuthors = Array.isArray(row.author) ? row.author : row.author !== void 0 ? [row.author] : [];
+    for (const author of rawAuthors) {
+      if (typeof author === "string" && author.trim()) {
+        authors.add(author.trim());
+      } else if (author && typeof author === "object") {
+        const a = author;
+        if (typeof a.name === "string" && a.name.trim()) authors.add(a.name.trim());
+        if (isArticle) {
+          const aTypes = Array.isArray(a["@type"]) ? a["@type"] : [a["@type"]];
+          const aId = typeof a["@id"] === "string" ? a["@id"].trim() : "";
+          if (aTypes.some((t) => String(t) === "Person")) articleAuthorTypes.add("Person");
+          else if (aTypes.some((t) => ["Organization", "Corporation", "LocalBusiness"].includes(String(t))) || aId && (orgNodeIds.has(aId) || /#(?:organization|org|publisher|company)\b/i.test(aId))) {
+            articleAuthorTypes.add("Organization");
+            if (organizationNames.size && !authors.size) authors.add([...organizationNames][0]);
+          }
+        }
+      }
+    }
+    for (const [key, target] of [["datePublished", published], ["dateModified", modified]]) {
+      const value = row[key];
+      if (typeof value === "string" && value.trim()) target.add(value.trim());
+    }
+  }
+  return {
+    types: [...types],
+    hasOrganization,
+    organizationNames: [...organizationNames],
+    sameAsUrls: [...sameAsUrls],
+    sameAsDomains: [...sameAsDomains],
+    hasAddress,
+    hasTelephone,
+    hasFoundingDate,
+    hasParentOrganization,
+    hasArticleNode,
+    articleAuthorTypes: [...articleAuthorTypes],
+    malformed,
+    authors: [...authors],
+    published: [...published],
+    modified: [...modified]
+  };
+}
+function toSupplementalJsonLd(parsed) {
+  return {
+    hasOrganization: parsed.hasOrganization,
+    organizationNames: parsed.organizationNames,
+    sameAsDomains: parsed.sameAsDomains,
+    hasAddress: parsed.hasAddress,
+    hasTelephone: parsed.hasTelephone,
+    hasFoundingDate: parsed.hasFoundingDate,
+    hasParentOrganization: parsed.hasParentOrganization,
+    articleAuthorTypes: parsed.articleAuthorTypes,
+    hasArticleNode: parsed.hasArticleNode,
+    dateModifiedValues: parsed.modified
+  };
 }
 function externalLinkCount(doc, baseUrl) {
   const base = new URL(baseUrl).hostname.replace(/^www\./, "");
@@ -12538,7 +13438,7 @@ function dateEvidence(doc, kind) {
     const visible2 = doc.bodyText.match(/(?:作者|撰稿|发布机构)\s*[:：]\s*([^\n。；]{1,80})/)?.[1];
     return visible2 ? [visible2] : [];
   }
-  const metaNames = kind === "published" ? ["article:published_time", "publishdate", "date"] : ["article:modified_time", "lastmod", "last-modified"];
+  const metaNames = kind === "published" ? ["article:published_time", "publishdate", "date"] : ["dateUpdate", "article:modified_time", "lastmod", "last-modified"];
   const values = [
     ...metaNames.map((name) => getHtmlMetaContent(doc, name)).filter((value) => Boolean(value)),
     ...kind === "published" ? structured.published : structured.modified
@@ -12769,13 +13669,18 @@ function evaluateWebsiteCheck(snapshot, timing) {
     ));
     const factSources = [text.body, ...extraDecisionPages.map((page) => docFor(page.page).bodyText)];
     const factScore = Math.max(...factSources.map((body) => scoreCitableFactByRule(body)));
-    const decisionKinds = [...new Set(extraDecisionPages.map((page) => page.kind))];
+    const verifiableSignals = Math.max(...factSources.map((body) => countVerifiableEvidenceSignals(body)));
+    const decisionKinds = [...new Set(extraDecisionPages.map((page) => EXTRA_PAGE_KIND_LABEL[page.kind]))];
     const decisionPageNote = decisionKinds.length ? `\u5DF2\u62BD\u6837\u51B3\u7B56\u9875\uFF1A${decisionKinds.join("\u3001")}` : "\u9996\u9875\u5BFC\u822A\u672A\u53D1\u73B0\u5B9A\u4EF7\u3001FAQ\u3001\u65B9\u6CD5\u8BBA\u6216\u5BF9\u6BD4\u7B49\u51B3\u7B56\u9875\u5165\u53E3";
     checks.push(result(
       "facts",
       factScore > 0 ? "pass" : "info",
-      factScore > 0 ? `\u53D1\u73B0\u65E5\u671F\u3001\u767E\u5206\u6BD4\u3001\u5355\u4F4D\u3001\u6807\u51C6\u53F7\u7B49\u5177\u4F53\u4E8B\u5B9E\u4FE1\u53F7\uFF1B${decisionPageNote}` : `\u672A\u53D1\u73B0\u89C4\u5219\u8986\u76D6\u7684\u5177\u4F53\u4E8B\u5B9E\u4FE1\u53F7\uFF1B\u4E0D\u4EE3\u8868\u5185\u5BB9\u6CA1\u6709\u4E8B\u5B9E\uFF08${decisionPageNote}\uFF09`,
-      [...evidence("\u89C4\u5219\u4FE1\u53F7", factScore > 0 ? "\u5DF2\u547D\u4E2D" : "\u672A\u547D\u4E2D"), ...evidence("\u51B3\u7B56\u9875\u62BD\u6837", decisionPageNote)]
+      factScore > 0 ? verifiableSignals > 0 ? `\u53D1\u73B0\u5177\u4F53\u6570\u636E\u4E0E\u53EF\u6838\u9A8C\u5B9E\u8BC1\u7EBF\u7D22\uFF08\u6848\u4F8B/\u6837\u672C\u91CF/\u51FA\u5904\uFF09\uFF1B${decisionPageNote}` : `\u53D1\u73B0\u57FA\u7840\u6570\u5B57\u3001\u65E5\u671F\u6216\u4EF7\u683C\u4FE1\u53F7\uFF0C\u4F46\u672A\u89C1\u5BA2\u6237\u6848\u4F8B\u3001\u6837\u672C\u91CF\u3001\u884C\u4E1A\u57FA\u51C6\u6216\u51FA\u5904\u7B49\u53EF\u6838\u9A8C\u5B9E\u8BC1\u7EBF\u7D22\uFF1B${decisionPageNote}` : `\u672A\u53D1\u73B0\u89C4\u5219\u8986\u76D6\u7684\u5177\u4F53\u4E8B\u5B9E\u4FE1\u53F7\uFF1B\u4E0D\u4EE3\u8868\u5185\u5BB9\u6CA1\u6709\u4E8B\u5B9E\uFF08${decisionPageNote}\uFF09`,
+      [
+        ...evidence("\u57FA\u7840\u6570\u636E\u4FE1\u53F7", factScore > 0 ? "\u5DF2\u547D\u4E2D" : "\u672A\u547D\u4E2D"),
+        ...evidence("\u53EF\u6838\u9A8C\u5B9E\u8BC1\u7EBF\u7D22", verifiableSignals > 0 ? `\u547D\u4E2D ${verifiableSignals} \u7C7B` : "\u672A\u68C0\u51FA\u6848\u4F8B/\u6837\u672C\u91CF/\u51FA\u5904"),
+        ...evidence("\u51B3\u7B56\u9875\u62BD\u6837", decisionPageNote)
+      ]
     ));
     const externalLinks = externalLinkCount(homeDoc, home.finalUrl);
     checks.push(result(
@@ -12804,11 +13709,20 @@ function evaluateWebsiteCheck(snapshot, timing) {
         [...evidence("og:site_name", ogSiteName ?? "\u672A\u58F0\u660E"), ...evidence("Organization", structured.organizationNames.join("\u3001") || "\u672A\u58F0\u660E")]
       ));
     }
+    const missingOrgMeta = [];
+    if (!structured.sameAsDomains.length) missingOrgMeta.push("sameAs");
+    if (!structured.hasAddress) missingOrgMeta.push("address");
+    if (!structured.hasTelephone) missingOrgMeta.push("telephone");
+    if (!structured.hasFoundingDate) missingOrgMeta.push("foundingDate");
     checks.push(result(
       "organization",
       structured.organizationNames.length ? "pass" : "info",
-      structured.organizationNames.length ? structured.sameAsDomains.length ? `\u7EC4\u7EC7\u540D\u79F0\uFF1A${structured.organizationNames.join("\u3001")}\uFF1BsameAs \u5DF2\u5173\u8054 ${structured.sameAsDomains.length} \u4E2A\u5916\u90E8\u4E3B\u4F53\uFF08${structured.sameAsDomains.slice(0, 4).join("\u3001")}\uFF09` : `\u7EC4\u7EC7\u540D\u79F0\uFF1A${structured.organizationNames.join("\u3001")}\uFF1B\u5C1A\u672A\u914D\u7F6E sameAs \u5173\u8054\u5916\u90E8\u5B98\u65B9\u4E3B\u4F53\uFF0C\u5EFA\u8BAE\u8865\u5145\u4EE5\u52A9 AI \u5B9E\u4F53\u5F52\u4E00` : "\u672A\u53D1\u73B0 Organization \u540D\u79F0\uFF1B\u53EF\u6309\u771F\u5B9E\u4E3B\u4F53\u8865\u5145\uFF0C\u5E76\u5EFA\u8BAE\u914D\u7F6E sameAs \u5173\u8054\u5916\u90E8\u5B98\u65B9\u4E3B\u4F53",
-      [...evidence("Organization", structured.organizationNames.join("\u3001") || "\u672A\u58F0\u660E"), ...evidence("sameAs \u5916\u90E8\u5173\u8054", structured.sameAsDomains.join("\u3001") || "\u672A\u58F0\u660E")]
+      structured.organizationNames.length ? missingOrgMeta.length === 0 ? `\u7EC4\u7EC7\u540D\u79F0\uFF1A${structured.organizationNames.join("\u3001")}\uFF1BsameAs \u5DF2\u5173\u8054 ${structured.sameAsDomains.length} \u4E2A\u5916\u90E8\u4E3B\u4F53\uFF08${structured.sameAsDomains.slice(0, 4).join("\u3001")}\uFF09\uFF0C\u5730\u5740/\u7535\u8BDD/\u6210\u7ACB\u65E5\u671F\u9F50\u5168` : `\u7EC4\u7EC7\u540D\u79F0\uFF1A${structured.organizationNames.join("\u3001")}\uFF1B${structured.sameAsDomains.length ? `sameAs \u5DF2\u5173\u8054 ${structured.sameAsDomains.length} \u4E2A\u5916\u90E8\u4E3B\u4F53\uFF0C` : ""}\u5C1A\u7F3A ${missingOrgMeta.join(" / ")}\uFF0C\u5EFA\u8BAE\u8865\u9F50\u4EE5\u52A9 AI \u5B9E\u4F53\u5F52\u4E00\uFF08\u6BCD\u516C\u53F8/\u5144\u5F1F\u7AD9\u653E parentOrganization\uFF09` : "\u672A\u53D1\u73B0 Organization \u540D\u79F0\uFF1B\u53EF\u6309\u771F\u5B9E\u4E3B\u4F53\u8865\u5145\uFF0C\u5E76\u5EFA\u8BAE\u914D\u7F6E sameAs \u5173\u8054\u5916\u90E8\u5B98\u65B9\u4E3B\u4F53",
+      [
+        ...evidence("Organization", structured.organizationNames.join("\u3001") || "\u672A\u58F0\u660E"),
+        ...evidence("sameAs \u5916\u90E8\u5173\u8054", structured.sameAsDomains.join("\u3001") || "\u672A\u58F0\u660E"),
+        ...missingOrgMeta.length ? evidence("\u5F85\u8865\u9F50\u5B57\u6BB5", missingOrgMeta.join("\u3001")) : []
+      ]
     ));
     const softRedirect = crawlByKey.get("clientSideRedirect");
     const scriptCount = homeDoc.scriptCount;
@@ -12854,272 +13768,56 @@ function evaluateWebsiteCheck(snapshot, timing) {
     !snapshot.resources.length ? "\u672C\u6B21\u672A\u62BD\u6837\u5230\u9700\u8981\u68C0\u67E5\u7684\u5173\u952E\u8D44\u6E90" : `\u62BD\u6837 ${snapshot.resources.length} \u4E2A\u5173\u952E\u8D44\u6E90\uFF1A${snapshot.resources.length - resourceFailures.length - resourceUnknown.length} \u4E2A\u53EF\u8FBE\u3001${resourceFailures.length} \u4E2A\u5931\u8D25\u3001${resourceUnknown.length} \u4E2A\u672A\u6D4B`,
     snapshot.resources.slice(0, 5).flatMap((resource) => evidence("\u8D44\u6E90", resource.status ? `HTTP ${resource.status}` : resource.reason ?? "\u672A\u6D4B", resource.url))
   ));
+  const usableExtraPages = snapshot.extraPages.filter(
+    (page) => successful(page.page) && !isSourceAccessChallenge(page.page.html)
+  );
+  const homeJsonLdParsed = home && homeDoc ? jsonLd(homeDoc.jsonLdScripts, home.finalUrl) : null;
+  const extraJsonLdParsed = usableExtraPages.map((page) => jsonLd(docFor(page.page).jsonLdScripts, page.page.finalUrl));
+  const isChineseHome = homeDoc ? isChineseHtmlDocument(homeDoc) : false;
+  const allArticleAuthorTypes = /* @__PURE__ */ new Set([
+    ...homeJsonLdParsed?.articleAuthorTypes ?? [],
+    ...extraJsonLdParsed.flatMap((item) => item.articleAuthorTypes)
+  ]);
+  const orgOnlyAuthorHint = allArticleAuthorTypes.size > 0 && !allArticleAuthorTypes.has("Person") && allArticleAuthorTypes.has("Organization");
+  const missingBaiduDateUpdate = Boolean(homeDoc && isChineseHome && !getHtmlMetaContent(homeDoc, "dateUpdate"));
   for (const key of ["author", "published_date", "modified_date"]) {
     const kind = key === "author" ? "author" : key === "published_date" ? "published" : "modified";
     const pages = [...home ? [home] : [], ...snapshot.extraPages.flatMap((page) => successful(page.page) ? [page.page] : [])];
     const values = [...new Set(pages.flatMap((page) => dateEvidence(docFor(page), kind)))];
     const title = key === "author" ? "\u4F5C\u8005" : key === "published_date" ? "\u53D1\u5E03\u65E5\u671F" : "\u4FEE\u6539\u65E5\u671F";
+    const extraNote = key === "author" && values.length && orgOnlyAuthorHint ? "\uFF08\u5F53\u524D\u7ED3\u6784\u5316\u4F5C\u8005\u4E3A\u673A\u6784\u4E3B\u4F53\uFF0C\u5185\u5BB9\u9875\u5EFA\u8BAE\u8865\u5145\u4E2A\u4EBA\u6216\u5BA1\u6838\u56E2\u961F\u7F72\u540D\uFF09" : key === "modified_date" && values.length && missingBaiduDateUpdate ? "\uFF08\u672A\u68C0\u6D4B\u5230\u767E\u5EA6\u65F6\u95F4\u56E0\u5B50 meta[name=dateUpdate]\uFF09" : "";
     checks.push(result(
       key,
       values.length ? "pass" : "info",
-      values.length ? `${title}\uFF1A${values.join("\u3001")}` : `\u672C\u6B21\u68C0\u67E5\u9875\u9762\u672A\u53D1\u73B0${title}\uFF1B\u6309\u9700\u4E3A\u66F4\u65B0\u578B\u5185\u5BB9\u8865\u5145`,
+      values.length ? `${title}\uFF1A${values.join("\u3001")}${extraNote}` : `\u672C\u6B21\u68C0\u67E5\u9875\u9762\u672A\u53D1\u73B0${title}\uFF1B\u6309\u9700\u4E3A\u66F4\u65B0\u578B\u5185\u5BB9\u8865\u5145`,
       evidence(title, values.join("\u3001") || "\u672A\u58F0\u660E")
     ));
   }
+  const sitemapHtml = successful(snapshot.sitemap.page) && !isSourceAccessChallenge(snapshot.sitemap.page.html) ? snapshot.sitemap.page.html : null;
+  const supplementalChecks = evaluateWebsiteSupplementalChecks({
+    isHttps,
+    finalUrl,
+    homeDoc,
+    extraPages: usableExtraPages.map((p) => ({ kind: p.kind, url: p.page.finalUrl, doc: docFor(p.page) })),
+    sitemapHtml,
+    llmsText: llmsUsable && snapshot.llms.page ? snapshot.llms.page.html : null,
+    certificate: snapshot.certificate,
+    baiduVerifyFiles: snapshot.baiduVerifyFiles,
+    homeJsonLd: homeJsonLdParsed ? toSupplementalJsonLd(homeJsonLdParsed) : null,
+    extraJsonLds: extraJsonLdParsed.map(toSupplementalJsonLd)
+  });
   const byKey = new Map(checks.map((check) => [check.key, check]));
   return buildWebsiteCheckReport({
     requestedUrl: snapshot.requestedUrl,
     finalUrl,
     checkedAt: timing.checkedAt,
     durationMs: timing.durationMs,
-    checks: WEBSITE_CHECK_DEFINITIONS.map((definition) => byKey.get(definition.key))
+    checks: WEBSITE_CHECK_DEFINITIONS.map((definition) => byKey.get(definition.key)),
+    supplementalChecks
   });
 }
 
 // src/china-seo-checks.ts
-import tls from "node:tls";
-function classifyTlsKeyType(input) {
-  if (input.asn1Curve || input.nistCurve) return "ecdsa";
-  if (input.modulus) return "rsa";
-  const cipher = (input.cipherName ?? "").toUpperCase();
-  if (cipher.includes("ECDSA")) return "ecdsa";
-  if (cipher.includes("_RSA_") || cipher.startsWith("RSA")) return "rsa";
-  if (typeof input.bits === "number" && input.bits >= 1024) return "rsa";
-  if (typeof input.bits === "number" && input.bits > 0 && input.bits <= 521) return "ecdsa";
-  return "unknown";
-}
-async function probeTlsCertificate(targetUrl, options = {}) {
-  let parsed;
-  try {
-    parsed = new URL(targetUrl);
-  } catch {
-    return {
-      probed: false,
-      protocol: null,
-      cipherName: null,
-      keyType: "unknown",
-      bits: null,
-      curve: null,
-      issuerCn: null,
-      error: "\u65E0\u6548 URL"
-    };
-  }
-  if (parsed.protocol !== "https:") {
-    return {
-      probed: false,
-      protocol: null,
-      cipherName: null,
-      keyType: "unknown",
-      bits: null,
-      curve: null,
-      issuerCn: null,
-      error: "\u975E HTTPS \u7AD9\u70B9\uFF0C\u8DF3\u8FC7 TLS \u8BC1\u4E66\u7B97\u6CD5\u63A2\u6D4B"
-    };
-  }
-  const host = parsed.hostname.replace(/^\[|\]$/g, "");
-  if (options.allowLocalhost && (host === "localhost" || host === "127.0.0.1" || host === "::1")) {
-    return {
-      probed: false,
-      protocol: null,
-      cipherName: null,
-      keyType: "unknown",
-      bits: null,
-      curve: null,
-      issuerCn: null,
-      error: "\u672C\u5730\u56DE\u73AF\u5730\u5740\u8DF3\u8FC7\u516C\u7F51 TLS \u517C\u5BB9\u6027\u63A2\u6D4B"
-    };
-  }
-  const port = parsed.port ? Number(parsed.port) : 443;
-  const timeoutMs = Math.min(options.timeoutMs ?? 8e3, 8e3);
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (result2) => {
-      if (settled) return;
-      settled = true;
-      resolve(result2);
-    };
-    const socket = tls.connect({
-      host,
-      port,
-      servername: host,
-      rejectUnauthorized: false,
-      minVersion: "TLSv1.2",
-      maxVersion: "TLSv1.2"
-    });
-    const timer = setTimeout(() => {
-      socket.destroy();
-      finish({
-        probed: false,
-        protocol: null,
-        cipherName: null,
-        keyType: "unknown",
-        bits: null,
-        curve: null,
-        issuerCn: null,
-        error: `TLS 1.2 \u63E1\u624B\u8D85\u65F6\uFF08${timeoutMs}ms\uFF09`
-      });
-    }, timeoutMs);
-    socket.once("secureConnect", () => {
-      clearTimeout(timer);
-      try {
-        const peer = socket.getPeerCertificate(true);
-        const cipher = socket.getCipher();
-        const protocol = socket.getProtocol();
-        const keyType = classifyTlsKeyType({
-          cipherName: cipher?.name ?? null,
-          asn1Curve: peer?.asn1Curve ?? null,
-          nistCurve: peer?.nistCurve ?? null,
-          modulus: peer?.modulus ?? null,
-          bits: typeof peer?.bits === "number" ? peer.bits : null
-        });
-        const result2 = {
-          probed: true,
-          protocol: protocol ?? null,
-          cipherName: cipher?.name ?? null,
-          keyType,
-          bits: typeof peer?.bits === "number" ? peer.bits : null,
-          curve: peer?.nistCurve || peer?.asn1Curve || null,
-          issuerCn: peer?.issuer?.CN ?? null,
-          error: null
-        };
-        socket.end();
-        finish(result2);
-      } catch (err) {
-        socket.destroy();
-        finish({
-          probed: false,
-          protocol: null,
-          cipherName: null,
-          keyType: "unknown",
-          bits: null,
-          curve: null,
-          issuerCn: null,
-          error: err instanceof Error ? err.message : String(err)
-        });
-      }
-    });
-    socket.once("error", (err) => {
-      clearTimeout(timer);
-      socket.destroy();
-      finish({
-        probed: false,
-        protocol: null,
-        cipherName: null,
-        keyType: "unknown",
-        bits: null,
-        curve: null,
-        issuerCn: null,
-        error: err.message
-      });
-    });
-  });
-}
-function evaluateTlsBaiduCompatibility(probe) {
-  if (!probe.probed) {
-    return {
-      key: "tls_baidu_rsa",
-      title: "\u767E\u5EA6 HTTPS \u8BC1\u4E66\u517C\u5BB9\u6027\uFF08RSA vs ECDSA\uFF09",
-      status: "skipped",
-      severity: "optional",
-      summary: probe.error ?? "\u672A\u6267\u884C TLS \u8BC1\u4E66\u7B97\u6CD5\u63A2\u6D4B",
-      details: { ...probe }
-    };
-  }
-  if (probe.keyType === "ecdsa") {
-    const certDesc = [probe.issuerCn, probe.curve ?? (probe.bits ? `ECDSA-${probe.bits}` : "ECDSA"), probe.cipherName].filter(Boolean).join(" / ");
-    const summary = `\u68C0\u6D4B\u5230\u7EAF ECDSA \u8BC1\u4E66\uFF08${certDesc}\uFF09\uFF0C\u767E\u5EA6\u641C\u7D22\u8D44\u6E90\u5E73\u53F0\u9A8C\u8BC1\u5668\u4E0E\u90E8\u5206\u65E7\u7248\u56FD\u5185\u722C\u866B\u53EF\u80FD\u63E1\u624B\u5931\u8D25\u5E76\u62A5\u201C\u65E0\u6CD5\u8FDE\u63A5\u5230\u60A8\u7F51\u7AD9\u7684\u670D\u52A1\u5668\u201D`;
-    const recommendation = "\u5EFA\u8BAE\u5728 Caddy \u5BF9\u5E94\u7AD9\u70B9\u5757\u6DFB\u52A0 tls { key_type rsa2048 }\uFF08\u6216\u5728 Nginx/CDN \u6539\u7528 RSA 2048 / RSA+ECDSA \u53CC\u8BC1\u4E66\uFF09\u540E\u91CD\u65B0\u7B7E\u53D1\u8BC1\u4E66\uFF0C\u53EF\u540C\u65F6\u517C\u5BB9\u767E\u5EA6\u3001\u5934\u6761\u3001\u641C\u72D7\u3001Google \u4E0E Bing\u3002";
-    return {
-      key: "tls_baidu_rsa",
-      title: "\u767E\u5EA6 HTTPS \u8BC1\u4E66\u517C\u5BB9\u6027\uFF08RSA vs ECDSA\uFF09",
-      status: "warn",
-      severity: "p1",
-      summary,
-      recommendation,
-      details: { ...probe },
-      actionableIssues: [
-        {
-          rule: "tls_baidu_rsa",
-          severity: "p1",
-          source: "homepage",
-          url: "",
-          desc: summary,
-          fix: recommendation,
-          impact: "\u6D89\u53CA\u7F51\u5173/CDN TLS \u8BC1\u4E66\u914D\u7F6E\u91CD\u7B7E\uFF0C\u4E0D\u5F71\u54CD\u9875\u9762\u4EE3\u7801\u4E0E\u4E1A\u52A1\u529F\u80FD",
-          autoFixScope: "server_config"
-        }
-      ]
-    };
-  }
-  if (probe.keyType === "rsa") {
-    return {
-      key: "tls_baidu_rsa",
-      title: "\u767E\u5EA6 HTTPS \u8BC1\u4E66\u517C\u5BB9\u6027\uFF08RSA vs ECDSA\uFF09",
-      status: "pass",
-      severity: "p1",
-      summary: `\u5DF2\u542F\u7528 RSA${probe.bits ? ` ${probe.bits}-bit` : ""} \u8BC1\u4E66\uFF08${probe.cipherName ?? "TLS 1.2"}\uFF09\uFF0C\u517C\u5BB9\u767E\u5EA6/\u5934\u6761/\u641C\u72D7/Google/Bing \u5168\u5F15\u64CE\u63E1\u624B`,
-      details: { ...probe }
-    };
-  }
-  return {
-    key: "tls_baidu_rsa",
-    title: "\u767E\u5EA6 HTTPS \u8BC1\u4E66\u517C\u5BB9\u6027\uFF08RSA vs ECDSA\uFF09",
-    status: "info",
-    severity: "optional",
-    summary: `\u5DF2\u5EFA\u7ACB TLS \u8FDE\u63A5\uFF08${probe.protocol ?? "unknown"} / ${probe.cipherName ?? "unknown"}\uFF09\uFF0C\u672A\u80FD\u8BC6\u522B\u8BC1\u4E66\u516C\u94A5\u7B97\u6CD5`,
-    details: { ...probe }
-  };
-}
-function extractMeaningfulTerms(text) {
-  const cleaned = text.replace(/[｜|—–\-·•,，。！？!?：:()（）【】\[\]\/\\]/g, " ").toLowerCase();
-  const terms = /* @__PURE__ */ new Set();
-  for (const m of cleaned.matchAll(/[a-z0-9]{2,}/g)) {
-    const token = m[0];
-    if (!["www", "com", "cn", "http", "https", "the", "and", "for"].includes(token)) {
-      terms.add(token);
-    }
-  }
-  for (const m of cleaned.matchAll(/[\u4e00-\u9fa5]{2,}/g)) {
-    const seg = m[0];
-    terms.add(seg);
-    if (seg.length >= 4) {
-      for (let i = 0; i <= seg.length - 2 && i < 12; i += 2) {
-        terms.add(seg.slice(i, i + 2));
-      }
-    }
-  }
-  return [...terms];
-}
-function splitMetaKeywords(raw) {
-  return raw.split(/[,，、|｜;；]+/).map((s) => s.trim()).filter(Boolean);
-}
-function detectRepeatedTitlePhrase(title) {
-  const lower = title.toLowerCase();
-  const segments = lower.replace(/[｜|_—–\-·•,，。！？!?：:()（）【】\[\]\/\\]/g, " ").split(/\s+/).map((s) => s.trim()).filter((s) => s.length >= 2);
-  const counts = /* @__PURE__ */ new Map();
-  for (const tok of segments) {
-    const next = (counts.get(tok) ?? 0) + 1;
-    counts.set(tok, next);
-    if (next >= 3) return tok;
-  }
-  const candidates = /* @__PURE__ */ new Set();
-  for (const seg of segments) {
-    if (seg.length >= 2 && seg.length <= 8) candidates.add(seg);
-    for (const m of seg.matchAll(/[a-z0-9]{2,}[\u4e00-\u9fa5]{1,4}|[\u4e00-\u9fa5]{2,4}/g)) {
-      candidates.add(m[0]);
-    }
-  }
-  for (const cand of candidates) {
-    let idx = 0;
-    let hits = 0;
-    while ((idx = lower.indexOf(cand, idx)) !== -1) {
-      hits += 1;
-      idx += cand.length;
-      if (hits >= 3) return cand;
-    }
-  }
-  return null;
-}
 function calculateDisplayByteLength(text) {
   let bytes = 0;
   for (const ch of text) {
@@ -13156,23 +13854,38 @@ function isPlaceholderTitle(title) {
   if (/^[a-z0-9._-]+\.(?:html?|php|jsp|aspx)$/i.test(normalized)) return true;
   return false;
 }
+function splitMetaKeywords2(raw) {
+  return raw.split(/[,，、|｜;；]{1,10}/).map((s) => s.trim()).filter(Boolean);
+}
 function evaluateTdkAndKeywords(html, existingSignals, options = {}) {
   const signals = existingSignals ?? inspectHtmlDocument(html);
   const title = (signals.title ?? "").trim();
   const titleBytes = calculateDisplayByteLength(title);
   const h1 = (signals.headings.find((h) => h.level === 1)?.text ?? "").trim();
   const keywordsRaw = (getHtmlMetaContent(signals, "keywords") ?? "").trim();
-  const keywordsList = keywordsRaw ? splitMetaKeywords(keywordsRaw) : [];
+  const keywordsList = keywordsRaw ? splitMetaKeywords2(keywordsRaw) : [];
   const applicableDevice = (getHtmlMetaContent(signals, "applicable-device") ?? "").trim();
-  const isChinesePage = /[\u4e00-\u9fa5]{10,}/.test(signals.bodyText || title);
+  const isChinesePage = isChineseHtmlDocument(signals);
   const issueSource = options.source ?? "homepage";
   const issueUrl = options.url ?? "";
+  const checks = evaluateWebsiteSupplementalChecks({
+    isHttps: true,
+    finalUrl: issueUrl || "https://example.com/",
+    homeDoc: signals,
+    extraPages: [],
+    sitemapHtml: null,
+    llmsText: null,
+    certificate: { status: "unknown", validTo: null, reason: null },
+    homeJsonLd: null,
+    extraJsonLds: []
+  });
+  const tdkItem = checks.find((c) => c.key === "tdk_china_seo");
   const warnings = [];
   const suggestions = [];
   const actionableIssues = [];
   if (title && isPlaceholderTitle(title)) {
     const desc = `\u9875\u9762 <title> \u4E3A\u9ED8\u8BA4\u5360\u4F4D\u540D\u6216\u7EAF\u6587\u4EF6\u540D\uFF08\u201C${title}\u201D\uFF09\uFF0C\u4F1A\u4E25\u91CD\u5F71\u54CD\u767E\u5EA6\u4E0E AI \u6458\u8981\u8BC6\u522B`;
-    const fix = "\u5C06 <title> \u66FF\u6362\u4E3A\u5305\u542B\u300C\u6838\u5FC3\u4EA7\u54C1/\u670D\u52A1\u540D + \u54C1\u724C\u540D\u300D\u7684\u771F\u5B9E\u4E2D\u6587\u6807\u9898\uFF08\u2264 32 \u6C49\u5B57 / 64 \u5B57\u8282\uFF09";
+    const fix = "\u5C06 <title> \u66FF\u6362\u4E3A\u5305\u542B\u300C\u6838\u5FC3\u4EA7\u54C1/\u670D\u52A1\u540D + \u54C1\u724C\u540D\u300D\u7684\u771F\u5B9E\u4E2D\u6587\u6807\u9898\uFF08\u2264 32 \u6C49\u5B57 / 64 \u663E\u793A\u5B57\u8282\uFF09";
     warnings.push(desc);
     suggestions.push(fix);
     actionableIssues.push({
@@ -13185,8 +13898,8 @@ function evaluateTdkAndKeywords(html, existingSignals, options = {}) {
       impact: "\u4EC5\u66F4\u65B0 <head> \u4E2D\u7684 <title>\uFF0C\u4E0D\u5F71\u54CD\u9875\u9762\u529F\u80FD\u4E0E\u6837\u5F0F",
       autoFixScope: "head_meta_only"
     });
-  } else if (titleBytes > 64) {
-    const desc = `<title> \u504F\u957F\uFF08${titleBytes} \u663E\u793A\u5B57\u8282 / ${title.length} \u5B57\u7B26\uFF0C\u8D85\u8FC7\u767E\u5EA6 64 \u5B57\u8282 / 32 \u6C49\u5B57\u63A8\u8350\u4E0A\u9650\uFF0C\u641C\u7D22\u7ED3\u679C\u6613\u88AB\u622A\u65AD\uFF09`;
+  } else if (isChinesePage && (title.length > BAIDU_TITLE_MAX_CHARS || titleBytes > 64) || !isChinesePage && title.length > 60) {
+    const desc = isChinesePage ? `<title> \u504F\u957F\uFF08${titleBytes} \u663E\u793A\u5B57\u8282 / ${title.length} \u5B57\u7B26\uFF0C\u8D85\u8FC7\u767E\u5EA6 64 \u5B57\u8282 / 32 \u6C49\u5B57\u63A8\u8350\u4E0A\u9650\uFF0C\u641C\u7D22\u7ED3\u679C\u6613\u88AB\u622A\u65AD\uFF09` : `<title> \u504F\u957F\uFF08${title.length} \u5B57\u7B26\uFF0C\u8D85\u8FC7 60 \u5B57\u7B26\u63A8\u8350\u4E0A\u9650\uFF09`;
     const fix = "\u5EFA\u8BAE\u5C06 <title> \u7CBE\u7B80\u81F3 \u2264 64 \u663E\u793A\u5B57\u8282\uFF08\u7EA6 32 \u4E2A\u6C49\u5B57\u5185\uFF09\uFF0C\u5C06\u6700\u6838\u5FC3\u7684\u7528\u6237\u641C\u7D22\u8BCD\u524D\u7F6E";
     warnings.push(desc);
     suggestions.push(fix);
@@ -13234,26 +13947,21 @@ function evaluateTdkAndKeywords(html, existingSignals, options = {}) {
       autoFixScope: "head_meta_only"
     });
   }
-  if (title && h1 && !isPlaceholderTitle(title)) {
-    const titleTerms = extractMeaningfulTerms(title);
-    const h1Lower = h1.toLowerCase();
-    const matched = titleTerms.filter((term) => h1Lower.includes(term));
-    if (titleTerms.length >= 2 && matched.length === 0) {
-      const desc = `\u9996\u9875 <title> \u4E0E <h1> \u7F3A\u5C11\u5171\u540C\u6838\u5FC3\u8BCD\uFF08H1\uFF1A\u201C${h1.slice(0, 32)}\u201D\uFF09\uFF0C\u9875\u9762\u4E3B\u9898\u805A\u7126\u5EA6\u504F\u5F31`;
-      const fix = "\u5EFA\u8BAE\u5728 <h1> \u4E2D\u81EA\u7136\u5305\u542B 1\u20132 \u4E2A\u4E0E <title> \u4E00\u81F4\u7684\u6838\u5FC3\u4E1A\u52A1\u641C\u7D22\u8BCD\uFF0C\u4E0D\u8981\u53EA\u5199\u62BD\u8C61\u54C1\u724C\u53E3\u53F7";
-      warnings.push(desc);
-      suggestions.push(fix);
-      actionableIssues.push({
-        rule: "title_h1_mismatch",
-        severity: "p1",
-        source: issueSource,
-        url: issueUrl,
-        desc,
-        fix,
-        impact: "\u4EC5\u5FAE\u8C03\u9996\u5C4F\u4E3B\u6807\u9898\u6587\u6848\uFF0C\u4E0D\u6539\u9875\u9762\u4EA4\u4E92\u903B\u8F91",
-        autoFixScope: "dom_structure"
-      });
-    }
+  if (title && h1 && !isPlaceholderTitle(title) && tdkItem.result.includes("\u7F3A\u5C11\u5171\u540C\u6838\u5FC3\u8BCD")) {
+    const desc = `\u9996\u9875 <title> \u4E0E <h1> \u7F3A\u5C11\u5171\u540C\u6838\u5FC3\u8BCD\uFF08H1\uFF1A\u201C${h1.slice(0, 32)}\u201D\uFF09\uFF0C\u9875\u9762\u4E3B\u9898\u805A\u7126\u5EA6\u504F\u5F31`;
+    const fix = "\u5EFA\u8BAE\u5728 <h1> \u4E2D\u81EA\u7136\u5305\u542B 1\u20132 \u4E2A\u4E0E <title> \u4E00\u81F4\u7684\u6838\u5FC3\u4E1A\u52A1\u641C\u7D22\u8BCD\uFF0C\u4E0D\u8981\u53EA\u5199\u62BD\u8C61\u54C1\u724C\u53E3\u53F7";
+    warnings.push(desc);
+    suggestions.push(fix);
+    actionableIssues.push({
+      rule: "title_h1_mismatch",
+      severity: "p1",
+      source: issueSource,
+      url: issueUrl,
+      desc,
+      fix,
+      impact: "\u4EC5\u5FAE\u8C03\u9996\u5C4F\u4E3B\u6807\u9898\u6587\u6848\uFF0C\u4E0D\u6539\u9875\u9762\u4EA4\u4E92\u903B\u8F91",
+      autoFixScope: "dom_structure"
+    });
   }
   const missingApplicableDevice = isChinesePage && !applicableDevice;
   if (missingApplicableDevice) {
@@ -13270,6 +13978,15 @@ function evaluateTdkAndKeywords(html, existingSignals, options = {}) {
       autoFixScope: "head_meta_only"
     });
   }
+  const details = {
+    titleLength: title.length,
+    titleDisplayBytes: titleBytes,
+    isPlaceholderTitle: Boolean(title && isPlaceholderTitle(title)),
+    keywordsCount: keywordsList.length,
+    keywordsChars: keywordsRaw.length,
+    hasH1: Boolean(h1),
+    hasApplicableDevice: Boolean(applicableDevice)
+  };
   if (warnings.length > 0) {
     return {
       key: "tdk_keywords_audit",
@@ -13278,15 +13995,7 @@ function evaluateTdkAndKeywords(html, existingSignals, options = {}) {
       severity: "p1",
       summary: warnings.join("\uFF1B"),
       recommendation: suggestions.join("\uFF1B"),
-      details: {
-        titleLength: title.length,
-        titleDisplayBytes: titleBytes,
-        isPlaceholderTitle: Boolean(title && isPlaceholderTitle(title)),
-        keywordsCount: keywordsList.length,
-        keywordsChars: keywordsRaw.length,
-        hasH1: Boolean(h1),
-        hasApplicableDevice: Boolean(applicableDevice)
-      },
+      details,
       actionableIssues
     };
   }
@@ -13298,14 +14007,7 @@ function evaluateTdkAndKeywords(html, existingSignals, options = {}) {
       severity: "optional",
       summary: `\u6807\u9898\uFF08${titleBytes} \u663E\u793A\u5B57\u8282 / ${title.length} \u5B57\u7B26\uFF09\u3001H1 \u4E0E meta keywords\uFF08${keywordsList.length} \u8BCD\uFF09\u5747\u7B26\u5408\u8DE8\u5F15\u64CE\u89C4\u8303\uFF1B\u672A\u68C0\u6D4B\u5230\u767E\u5EA6 applicable-device \u58F0\u660E`,
       recommendation: suggestions.join("\uFF1B"),
-      details: {
-        titleLength: title.length,
-        titleDisplayBytes: titleBytes,
-        isPlaceholderTitle: false,
-        keywordsCount: keywordsList.length,
-        hasH1: Boolean(h1),
-        hasApplicableDevice: false
-      },
+      details,
       actionableIssues
     };
   }
@@ -13315,14 +14017,7 @@ function evaluateTdkAndKeywords(html, existingSignals, options = {}) {
     status: "pass",
     severity: "p1",
     summary: `\u6807\u9898\uFF08${titleBytes} \u663E\u793A\u5B57\u8282 / ${title.length} \u5B57\u7B26\uFF09\u3001H1 \u5BF9\u9F50\u3001meta keywords\uFF08${keywordsList.length} \u8BCD\uFF09\u53CA\u79FB\u52A8\u9002\u914D\u58F0\u660E\u5747\u7B26\u5408 Google/Bing/\u767E\u5EA6\u89C4\u8303`,
-    details: {
-      titleLength: title.length,
-      titleDisplayBytes: titleBytes,
-      isPlaceholderTitle: false,
-      keywordsCount: keywordsList.length,
-      hasH1: Boolean(h1),
-      hasApplicableDevice: Boolean(applicableDevice)
-    },
+    details,
     actionableIssues
   };
 }
@@ -13461,37 +14156,39 @@ function evaluateBaiduHtmlHygiene(input) {
   }
   const dateUpdateRaw = (getHtmlMetaContent(signals, "dateupdate") ?? "").trim();
   const dateUpdateValid = Boolean(dateUpdateRaw && VALID_DATE_UPDATE_RE.test(dateUpdateRaw));
-  if (isChinesePage && !dateUpdateRaw) {
-    const today = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
-    const desc = '\u4E2D\u6587\u9875\u9762\u672A\u68C0\u6D4B\u5230\u767E\u5EA6\u65F6\u95F4\u4FE1\u53F7\u6807\u7B7E <meta name="dateUpdate">';
-    const fix = `\u53EF\u5728 <head> \u8865\u5145 <meta name="dateUpdate" content="${today}">\uFF08\u5E76\u4E0E JSON-LD dateModified / sitemap lastmod \u540C\u6B65\uFF09`;
-    optionalMessages.push(desc);
-    recommendations.push(fix);
-    actionableIssues.push({
-      rule: "meta_date_update",
-      severity: "optional",
-      source: issueSource,
-      url: pageUrl,
-      desc,
-      fix,
-      impact: "\u4EC5\u5728 <head> \u65B0\u589E\u4E00\u6761 meta \u6807\u7B7E\uFF0C\u4E0D\u5F71\u54CD\u9875\u9762\u529F\u80FD\u4E0E\u5C55\u73B0",
-      autoFixScope: "head_meta_only"
-    });
-  } else if (dateUpdateRaw && !dateUpdateValid) {
-    const desc = `<meta name="dateUpdate"> \u683C\u5F0F\u4E0D\u89C4\u8303\uFF08\u5F53\u524D\u4E3A \u201C${dateUpdateRaw}\u201D\uFF0C\u767E\u5EA6\u8981\u6C42 YYYY-MM-DD[ HH:MM:SS] \u6216 ISO8601\uFF09`;
-    const fix = '\u5C06 <meta name="dateUpdate"> \u7684 content \u6539\u4E3A\u6807\u51C6 YYYY-MM-DD \u6216 YYYY-MM-DD HH:MM:SS \u683C\u5F0F';
-    optionalMessages.push(desc);
-    recommendations.push(fix);
-    actionableIssues.push({
-      rule: "meta_date_update",
-      severity: "optional",
-      source: issueSource,
-      url: pageUrl,
-      desc,
-      fix,
-      impact: "\u4EC5\u4FEE\u6B63 <head> \u4E2D\u7684 dateUpdate meta \u6807\u7B7E\uFF0C\u4E0D\u5F71\u54CD\u529F\u80FD",
-      autoFixScope: "head_meta_only"
-    });
+  if (!input.skipDateUpdate) {
+    if (isChinesePage && !dateUpdateRaw) {
+      const today = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+      const desc = '\u4E2D\u6587\u9875\u9762\u672A\u68C0\u6D4B\u5230\u767E\u5EA6\u65F6\u95F4\u4FE1\u53F7\u6807\u7B7E <meta name="dateUpdate">';
+      const fix = `\u53EF\u5728 <head> \u8865\u5145 <meta name="dateUpdate" content="${today}">\uFF08\u5E76\u4E0E JSON-LD dateModified / sitemap lastmod \u540C\u6B65\uFF09`;
+      optionalMessages.push(desc);
+      recommendations.push(fix);
+      actionableIssues.push({
+        rule: "meta_date_update",
+        severity: "optional",
+        source: issueSource,
+        url: pageUrl,
+        desc,
+        fix,
+        impact: "\u4EC5\u5728 <head> \u65B0\u589E\u4E00\u6761 meta \u6807\u7B7E\uFF0C\u4E0D\u5F71\u54CD\u9875\u9762\u529F\u80FD\u4E0E\u5C55\u73B0",
+        autoFixScope: "head_meta_only"
+      });
+    } else if (dateUpdateRaw && !dateUpdateValid) {
+      const desc = `<meta name="dateUpdate"> \u683C\u5F0F\u4E0D\u89C4\u8303\uFF08\u5F53\u524D\u4E3A \u201C${dateUpdateRaw}\u201D\uFF0C\u767E\u5EA6\u8981\u6C42 YYYY-MM-DD[ HH:MM:SS] \u6216 ISO8601\uFF09`;
+      const fix = '\u5C06 <meta name="dateUpdate"> \u7684 content \u6539\u4E3A\u6807\u51C6 YYYY-MM-DD \u6216 YYYY-MM-DD HH:MM:SS \u683C\u5F0F';
+      optionalMessages.push(desc);
+      recommendations.push(fix);
+      actionableIssues.push({
+        rule: "meta_date_update",
+        severity: "optional",
+        source: issueSource,
+        url: pageUrl,
+        desc,
+        fix,
+        impact: "\u4EC5\u4FEE\u6B63 <head> \u4E2D\u7684 dateUpdate meta \u6807\u7B7E\uFF0C\u4E0D\u5F71\u54CD\u529F\u80FD",
+        autoFixScope: "head_meta_only"
+      });
+    }
   }
   const charsetEarly = hasCharsetInFirst1024Bytes(input.html);
   if (!charsetEarly) {
@@ -13617,124 +14314,101 @@ function evaluateWebmasterCoverage(html) {
   return {
     key: "webmaster_coverage",
     title: "\u56FD\u5185\u5916\u7AD9\u957F\u5E73\u53F0\u9A8C\u8BC1\u6807\u7B7E\u8986\u76D6\uFF08\u53C2\u8003\uFF09",
-    status: detected.length >= 2 ? "info" : "info",
+    status: "info",
     severity: "optional",
     summary: detected.length > 0 ? `\u9996\u9875\u5DF2\u68C0\u6D4B\u5230 HTML \u9A8C\u8BC1\u6807\u7B7E\uFF1A${detected.join("\u3001")}${hasToutiaoPush ? "\uFF08\u542B\u5934\u6761\u81EA\u52A8\u6536\u5F55 JS\uFF09" : ""}\uFF08\u6CE8\uFF1ADNS TXT/\u6587\u4EF6\u9A8C\u8BC1\u6216\u5916\u7F6E\u811A\u672C\u52A0\u8F7D\u4E0D\u4F1A\u4F53\u73B0\u5728\u9996\u9875 HTML \u4E2D\uFF09` : "\u9996\u9875\u672A\u68C0\u6D4B\u5230\u5E38\u89C1\u7AD9\u957F\u5E73\u53F0 HTML \u9A8C\u8BC1\u6807\u7B7E\uFF08\u5982\u5DF2\u7528 DNS TXT/\u6587\u4EF6\u9A8C\u8BC1\u53EF\u5FFD\u7565\uFF09",
     recommendation: missing.length > 0 ? `\u82E5\u5C1A\u672A\u901A\u8FC7 DNS/\u6587\u4EF6\u9A8C\u8BC1\uFF0C\u53EF\u6309\u4E1A\u52A1\u9700\u8981\u8865\u5145\u9A8C\u8BC1 ${missing.join("\u3001")} \u7AD9\u957F\u5E73\u53F0\u5E76\u63D0\u4EA4 sitemap.xml\uFF0C\u914D\u5408 keygeo push \u4E00\u952E\u63A8\u9001 IndexNow \u4E0E\u767E\u5EA6 API\u3002` : void 0,
     details: { detected, missing, hasToutiaoPush }
   };
 }
-function extractHomepageDateModified(signals) {
-  for (const raw of signals.jsonLdScripts) {
-    const match = raw.match(/"dateModified"\s*:\s*"(\d{4}-\d{2}-\d{2})"/);
-    if (match?.[1]) return match[1];
-  }
-  return null;
-}
-function extractHomepageSitemapLastmod(sitemapXml, homepageUrl) {
-  if (!sitemapXml) return null;
-  let normHome;
-  try {
-    const parsed = new URL(homepageUrl);
-    normHome = `${parsed.origin}${parsed.pathname.replace(/\/+$/, "") || "/"}`;
-  } catch {
-    return null;
-  }
-  const urlBlockRe = /<url>([\s\S]*?)<\/url>/gi;
-  let match;
-  while ((match = urlBlockRe.exec(sitemapXml.slice(0, 2e5))) !== null) {
-    const block = match[1] ?? "";
-    const locMatch = block.match(/<loc>\s*([^<\s]+)\s*<\/loc>/i);
-    const lastmodMatch = block.match(/<lastmod>\s*(\d{4}-\d{2}-\d{2})/i);
-    if (!locMatch?.[1] || !lastmodMatch?.[1]) continue;
-    try {
-      const parsedLoc = new URL(locMatch[1].trim());
-      const normLoc = `${parsedLoc.origin}${parsedLoc.pathname.replace(/\/+$/, "") || "/"}`;
-      if (normLoc === normHome) return lastmodMatch[1];
-    } catch {
-    }
-  }
-  return null;
-}
-function evaluateAiManifestSync(input) {
-  const signals = inspectHtmlDocument(input.homepageHtml);
-  const title = (signals.title ?? "").trim();
-  const h1 = (signals.headings.find((h) => h.level === 1)?.text ?? "").trim();
-  const jsonLdDate = extractHomepageDateModified(signals);
-  const sitemapDate = extractHomepageSitemapLastmod(input.sitemapXml ?? "", input.homepageUrl);
-  const warnings = [];
-  const suggestions = [];
-  if (input.llmsTxt && input.llmsTxt.trim().length > 0) {
-    const llmsLower = input.llmsTxt.toLowerCase();
-    const titleSegments = `${title} ${h1}`.split(/[｜|—–\-·•,，。！？!?：:\s]+/).map((s) => s.trim()).filter((s) => s.length >= 3 && !/^本地测试$/i.test(s));
-    const uniqueSegments = [...new Set(titleSegments)].slice(0, 8);
-    if (uniqueSegments.length >= 2) {
-      const matched = uniqueSegments.filter((seg) => llmsLower.includes(seg.toLowerCase()));
-      const hitRatio = matched.length / uniqueSegments.length;
-      if (hitRatio < 0.25) {
-        warnings.push(
-          `\u68C0\u6D4B\u5230 llms.txt \u4E0E\u9996\u9875\u6700\u65B0\u6807\u9898/H1 \u5B58\u5728\u53E3\u5F84\u6F02\u79FB\uFF08\u9996\u9875 ${uniqueSegments.length} \u4E2A\u6838\u5FC3\u77ED\u8BED\u4EC5\u547D\u4E2D ${matched.length} \u4E2A\uFF09`
-        );
-        suggestions.push(
-          "\u6BCF\u6B21\u66F4\u65B0\u9996\u9875\u6807\u9898\u3001\u6838\u5FC3\u5356\u70B9\u6216\u5173\u952E\u8BCD\u540E\uFF0C\u540C\u6B65\u66F4\u65B0 llms.txt\u3001llms-full.txt\u3001ai/*.json \u4E0E feed.xml\uFF0C\u907F\u514D\u5927\u6A21\u578B\u6293\u53D6\u5230\u65E7\u7248\u53E3\u5F84"
-        );
-      }
-    }
-    if (jsonLdDate) {
-      const llmsDateMatch = input.llmsTxt.match(/(\d{4}-\d{2}-\d{2})/);
-      if (llmsDateMatch?.[1] && llmsDateMatch[1] < jsonLdDate) {
-        warnings.push(`llms.txt \u6807\u6CE8\u65E5\u671F\uFF08${llmsDateMatch[1]}\uFF09\u843D\u540E\u4E8E\u9996\u9875\u66F4\u65B0\u65E5\u671F\uFF08${jsonLdDate}\uFF09`);
-        suggestions.push(`\u5C06 llms.txt \u66F4\u65B0\u65E5\u671F\u4E0E\u6B63\u6587\u540C\u6B65\u81F3 ${jsonLdDate}`);
-      }
-    }
-  }
-  if (jsonLdDate && sitemapDate && sitemapDate !== jsonLdDate) {
-    warnings.push(`sitemap.xml \u9996\u9875 <lastmod>\uFF08${sitemapDate}\uFF09\u4E0E\u9875\u9762 JSON-LD dateModified\uFF08${jsonLdDate}\uFF09\u4E0D\u4E00\u81F4`);
-    suggestions.push("\u5728\u6784\u5EFA\u6216\u53D1\u7248\u811A\u672C\u4E2D\u4FDD\u6301 sitemap.xml <lastmod> \u4E0E\u9875\u9762 dateModified \u4E00\u81F4\uFF0C\u63D0\u5347\u641C\u7D22\u5F15\u64CE\u4FE1\u4EFB\u5EA6");
-  }
-  if (warnings.length > 0) {
-    const summary = warnings.join("\uFF1B");
-    const recommendation = suggestions.join("\uFF1B");
+function supplementalAutoFixMeta(key) {
+  if (key === "tls_baidu_rsa") {
     return {
-      key: "ai_manifest_sync",
-      title: "AI \u53D1\u73B0\u6E05\u5355\u4E0E Sitemap \u53E3\u5F84\u540C\u6B65\u68C0\u67E5",
-      status: "warn",
-      severity: "p1",
-      summary,
-      recommendation,
-      details: { hasLlmsTxt: Boolean(input.llmsTxt), jsonLdDate, sitemapDate },
-      actionableIssues: [
-        {
-          rule: "ai_manifest_sync",
-          severity: "p1",
-          source: "homepage",
-          url: input.homepageUrl,
-          desc: summary,
-          fix: recommendation,
-          impact: "\u4EC5\u66F4\u65B0 llms.txt / sitemap.xml \u7B49\u9759\u6001\u6E05\u5355\u6587\u4EF6\uFF0C\u4E0D\u5F71\u54CD\u4E1A\u52A1\u4EE3\u7801",
-          autoFixScope: "manifest_sync"
-        }
-      ]
+      impact: "\u6D89\u53CA\u7F51\u5173/CDN TLS \u8BC1\u4E66\u914D\u7F6E\u91CD\u7B7E\uFF0C\u4E0D\u5F71\u54CD\u9875\u9762\u4EE3\u7801\u4E0E\u4E1A\u52A1\u529F\u80FD",
+      autoFixScope: "server_config"
     };
   }
-  if (!input.llmsTxt && !sitemapDate) {
+  if (key === "ai_manifest_sync") {
     return {
-      key: "ai_manifest_sync",
-      title: "AI \u53D1\u73B0\u6E05\u5355\u4E0E Sitemap \u53E3\u5F84\u540C\u6B65\u68C0\u67E5",
-      status: "skipped",
-      severity: "optional",
-      summary: "\u7AD9\u70B9\u672A\u914D\u7F6E llms.txt \u6216 sitemap <lastmod>\uFF0C\u8DF3\u8FC7\u53E3\u5F84\u6F02\u79FB\u6BD4\u5BF9",
-      details: { hasLlmsTxt: false, jsonLdDate, sitemapDate }
+      impact: "\u4EC5\u540C\u6B65\u66F4\u65B0\u7AD9\u70B9\u6839\u76EE\u5F55\u9759\u6001\u53D1\u73B0\u6E05\u5355\u6587\u4EF6\uFF0C\u4E0D\u5F71\u54CD\u4E1A\u52A1\u4EE3\u7801",
+      autoFixScope: "manifest_sync"
+    };
+  }
+  if (key === "content_layer_depth") {
+    return {
+      impact: "\u9700\u6309\u4E1A\u52A1\u8282\u594F\u89C4\u5212\u5185\u5BB9\u4E13\u9898\u9875\u4E0E\u535A\u5BA2/\u6307\u5357\u8D44\u4EA7\uFF0C\u4E0D\u6539\u52A8\u73B0\u6709\u529F\u80FD",
+      autoFixScope: "manual"
     };
   }
   return {
-    key: "ai_manifest_sync",
-    title: "AI \u53D1\u73B0\u6E05\u5355\u4E0E Sitemap \u53E3\u5F84\u540C\u6B65\u68C0\u67E5",
-    status: "pass",
-    severity: "p1",
-    summary: "\u9996\u9875\u6807\u9898/\u66F4\u65B0\u65E5\u671F\u4E0E llms.txt\u3001sitemap.xml \u4FDD\u6301\u540C\u6B65\uFF0C\u65E0\u660E\u663E\u53E3\u5F84\u6F02\u79FB",
-    details: { hasLlmsTxt: Boolean(input.llmsTxt), jsonLdDate, sitemapDate }
+    impact: "\u4EC5\u66F4\u65B0\u9875\u9762 <head> \u5143\u6570\u636E\u3001\u7ED3\u6784\u5316\u6807\u8BB0\u6216\u7AD9\u70B9\u9A8C\u8BC1/\u7EDF\u8BA1\u914D\u7F6E\uFF0C\u4E0D\u5F71\u54CD\u4E1A\u52A1\u529F\u80FD\u4E0E\u6837\u5F0F",
+    autoFixScope: "head_meta_only"
   };
+}
+function mapSupplementalChecksToChinaSeo(supplementalChecks, pageUrl = "") {
+  return supplementalChecks.map((item) => {
+    const fixMeta = supplementalAutoFixMeta(item.key);
+    if (item.status === "issue") {
+      return {
+        key: item.key,
+        title: item.title,
+        status: "warn",
+        severity: "p1",
+        summary: item.result,
+        recommendation: item.recommendation,
+        actionableIssues: [
+          {
+            rule: item.key,
+            severity: "p1",
+            source: "homepage",
+            url: pageUrl,
+            desc: item.result,
+            fix: item.recommendation,
+            impact: fixMeta.impact,
+            autoFixScope: fixMeta.autoFixScope
+          }
+        ]
+      };
+    }
+    if (item.status === "pass") {
+      return {
+        key: item.key,
+        title: item.title,
+        status: "pass",
+        severity: "p1",
+        summary: item.result
+      };
+    }
+    if (item.status === "not_applicable" || item.status === "unknown") {
+      return {
+        key: item.key,
+        title: item.title,
+        status: "skipped",
+        severity: "optional",
+        summary: item.result
+      };
+    }
+    return {
+      key: item.key,
+      title: item.title,
+      status: "info",
+      severity: "optional",
+      summary: item.result,
+      recommendation: item.recommendation,
+      actionableIssues: [
+        {
+          rule: item.key,
+          severity: "optional",
+          source: "homepage",
+          url: pageUrl,
+          desc: item.result,
+          fix: item.recommendation,
+          impact: fixMeta.impact,
+          autoFixScope: fixMeta.autoFixScope
+        }
+      ]
+    };
+  });
 }
 
 // src/website-audit.ts
@@ -13778,6 +14452,8 @@ var HEAD_META_KEYS = /* @__PURE__ */ new Set([
   "SUBPAGE_NOINDEX",
   "SUBPAGE_NO_TITLE",
   "SUBPAGE_PLACEHOLDER_TITLE",
+  "SUBPAGE_TITLE_TOO_LONG",
+  "SUBPAGE_NO_DATE_UPDATE",
   "SUBPAGE_NO_DESC",
   "SUBPAGE_NO_CANONICAL",
   "SUBPAGE_NO_JSONLD"
@@ -13969,6 +14645,23 @@ async function auditSingleSubpage(target, options) {
       if (!hasH1) issues.push({ severity: "p1", code: "SUBPAGE_NO_H1", message: "\u7F3A\u5C11\u4E3B\u6807\u9898\uFF08<h1>\uFF09" });
       if (!canonical) issues.push({ severity: "optional", code: "SUBPAGE_NO_CANONICAL", message: "\u672A\u58F0\u660E canonical \u89C4\u8303\u94FE\u63A5" });
       if (!hasJsonLd) issues.push({ severity: "optional", code: "SUBPAGE_NO_JSONLD", message: "\u672A\u68C0\u6D4B\u5230 JSON-LD \u7ED3\u6784\u5316\u6570\u636E" });
+      if (isChineseHtmlDocument(signals)) {
+        const titleLen = (signals.title ?? "").trim().length;
+        if (titleLen > BAIDU_TITLE_MAX_CHARS) {
+          issues.push({
+            severity: "optional",
+            code: "SUBPAGE_TITLE_TOO_LONG",
+            message: `\u9875\u9762 <title> \u4E3A ${titleLen} \u5B57\uFF08\u8D85\u8FC7\u767E\u5EA6\u5EFA\u8BAE\u4E0A\u9650 ${BAIDU_TITLE_MAX_CHARS} \u5B57\uFF0C\u7ED3\u679C\u9875\u6613\u88AB\u622A\u65AD\uFF09`
+          });
+        }
+        if (!getHtmlMetaContent(signals, "dateUpdate")) {
+          issues.push({
+            severity: "optional",
+            code: "SUBPAGE_NO_DATE_UPDATE",
+            message: '\u672A\u914D\u7F6E\u767E\u5EA6\u65F6\u95F4\u56E0\u5B50 <meta name="dateUpdate">'
+          });
+        }
+      }
     }
     return {
       url: target.url,
@@ -14089,34 +14782,45 @@ async function runKeygeoWebsiteAudit(input) {
   const optionalNotes = [];
   const actionableIssues = [];
   const effectiveFinalUrl = report.finalUrl ?? requestedUrl;
-  const chinaSeoChecks = [];
-  const tlsProbe = await probeTlsCertificate(effectiveFinalUrl, { allowLocalhost, timeoutMs });
-  chinaSeoChecks.push(evaluateTlsBaiduCompatibility(tlsProbe));
+  const chinaSeoChecks = mapSupplementalChecksToChinaSeo(
+    report.supplementalChecks ?? [],
+    effectiveFinalUrl
+  );
   if (snapshot.homepage.page && snapshot.homepage.page.status >= 200 && snapshot.homepage.page.status < 300) {
-    const homeSignals = inspectHtmlDocument(snapshot.homepage.page.html.slice(0, MAX_SCAN_HTML_BYTES));
-    chinaSeoChecks.push(
-      evaluateTdkAndKeywords(snapshot.homepage.page.html, homeSignals, {
+    const homeHtml = snapshot.homepage.page.html;
+    const homeSignals = inspectHtmlDocument(homeHtml.slice(0, MAX_SCAN_HTML_BYTES));
+    const homeTitle = (homeSignals.title ?? "").trim();
+    if (homeTitle && isPlaceholderTitle(homeTitle)) {
+      const desc = `\u9875\u9762 <title> \u4E3A\u9ED8\u8BA4\u5360\u4F4D\u540D\u6216\u7EAF\u6587\u4EF6\u540D\uFF08\u201C${homeTitle}\u201D\uFF09\uFF0C\u4F1A\u4E25\u91CD\u5F71\u54CD\u767E\u5EA6\u4E0E AI \u6458\u8981\u8BC6\u522B`;
+      const fix = "\u5C06 <title> \u66FF\u6362\u4E3A\u5305\u542B\u300C\u6838\u5FC3\u4EA7\u54C1/\u670D\u52A1\u540D + \u54C1\u724C\u540D\u300D\u7684\u771F\u5B9E\u4E2D\u6587\u6807\u9898\uFF08\u2264 32 \u6C49\u5B57 / 64 \u663E\u793A\u5B57\u8282\uFF09";
+      p1Issues.push({
+        key: "title_placeholder",
+        title: "\u9875\u9762\u6807\u9898\u5360\u4F4D\u540D\u68C0\u67E5",
+        result: `${desc}\u3002\u5EFA\u8BAE\uFF1A${fix}`,
         source: "homepage",
         url: effectiveFinalUrl
-      })
-    );
+      });
+      actionableIssues.push({
+        rule: "title_placeholder",
+        severity: "p1",
+        source: "homepage",
+        url: effectiveFinalUrl,
+        desc,
+        fix,
+        impact: "\u4EC5\u66F4\u65B0 <head> \u4E2D\u7684 <title>\uFF0C\u4E0D\u5F71\u54CD\u9875\u9762\u529F\u80FD\u4E0E\u6837\u5F0F",
+        autoFixScope: "head_meta_only"
+      });
+    }
     chinaSeoChecks.push(
       evaluateBaiduHtmlHygiene({
-        html: snapshot.homepage.page.html,
+        html: homeHtml,
         pageUrl: effectiveFinalUrl,
         source: "homepage",
-        existingSignals: homeSignals
+        existingSignals: homeSignals,
+        skipDateUpdate: true
       })
     );
-    chinaSeoChecks.push(
-      evaluateAiManifestSync({
-        homepageUrl: effectiveFinalUrl,
-        homepageHtml: snapshot.homepage.page.html,
-        llmsTxt: snapshot.llms.page?.status === 200 ? snapshot.llms.page.html : null,
-        sitemapXml: snapshot.sitemap.page?.status === 200 ? snapshot.sitemap.page.html : null
-      })
-    );
-    chinaSeoChecks.push(evaluateWebmasterCoverage(snapshot.homepage.page.html));
+    chinaSeoChecks.push(evaluateWebmasterCoverage(homeHtml));
     if (subpages.length > 0) {
       const duplicateTitleIssues = evaluateDuplicatePageTitles([
         { url: effectiveFinalUrl, title: homeSignals.title ?? null },
@@ -14573,7 +15277,7 @@ function formatWebsiteAuditText(audit2) {
 }
 
 // src/mcp-stdio.ts
-var KEYGEO_CLI_VERSION = "0.3.0";
+var KEYGEO_CLI_VERSION = "0.3.1";
 var MCP_TOOLS = [
   {
     name: "keygeo_check_website",
