@@ -11,7 +11,7 @@
     {
       "id": 2,
       "prompt": "帮我检查 https://example.com 和它的核心子页，看看有没有百度验证失败风险或者多页标题重复",
-      "expected_output": "Agent 运行 `keygeo check https://example.com --pages 5 --json`，重点回报 `tls_baidu_rsa`（检测纯 ECDSA 证书风险并建议 RSA 2048）、`duplicate_page_title`（跨页重复 `<title>`）、`title_byte_length`（超 64 显示字节/32 汉字）及 `iframe_main_content`（大 iframe 阻断），按 P0 → P1 → optional 分层总结，不把 optional 项夸大为阻塞错误。",
+      "expected_output": "Agent 运行 `keygeo check https://example.com --pages 5 --json`，重点回报 `tls_baidu_rsa`（检测纯 ECDSA 证书风险并建议 RSA 2048）、`duplicate_page_title`（跨页重复 `<title>`）及 `iframe_main_content`（大 iframe 阻断），将 `title_byte_length`（按显示字节而非死板字符数判断，超 64/72 字节仅作 CTR 展示提示、不影响收录排名）归类到 optional，按 P0 → P1 → optional 分层总结，不把 optional 项夸大为阻塞错误。",
       "files": []
     },
     {

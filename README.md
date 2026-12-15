@@ -45,7 +45,7 @@
 | 检查场景 | `keygeo-cli` 本地开源版（v0.3.1） | 常见单页英文检测脚本 |
 |---|---|---|
 | **官网 32 项 AI 可读性体检**（抓取阻断、CSR 空壳、`noindex`、结构化数据、实体信号） | ✅ 支持单页、核心 5 页抽查（`--pages 5`）、离线 `--file` 直检与 CI 门禁（`--fail-on p0`） | 仅检查少量基础字段 |
-| **8 项中文搜索与内容基础补充体检 + 百度 Spider 规范**（RSA/ECDSA 证书含 TLS 1.2 回退、百度验证 404 冲突、内容资产层厚度、正文大 `iframe`、64 字节/占位/跨页重复标题、URL 规范、`dateUpdate`、实体字段完整度、统计脚本、前 1024 字节 `charset`） | ✅ 与官网在线版全端同源 + 保守防焦虑分级 + `actionableIssues` 改法与影响面 | ❌ 无 |
+| **8 项中文搜索与内容基础补充体检 + 百度 Spider 规范**（RSA/ECDSA 证书含 TLS 1.2 回退、百度验证 404 冲突、内容资产层厚度、正文大 `iframe`、占位/跨页重复标题与显示宽度提示、URL 规范、`dateUpdate`、实体字段完整度、统计脚本、前 1024 字节 `charset`） | ✅ 与官网在线版全端同源 + 保守防焦虑分级 + `actionableIssues` 改法与影响面 | ❌ 无 |
 | **页面子链回扫与不规范链接识别**（同站/跨站/大小写路径与追踪参数） | ✅ `keygeo links` + `--out` 导出清单 | ❌ 无 |
 | **AI 发现清单同步检查**（首页改版后核对 `llms.txt` 与 `sitemap.xml` 是否漂移） | ✅ 自动比对口径与更新日期 | ❌ 无 |
 | **发版一键推送搜索引擎**（IndexNow + 百度普通收录 API） | ✅ `keygeo push` 干跑预览 + 自动脱敏正式推送 | ❌ 无 |
@@ -81,8 +81,8 @@ node dist/cli.mjs check https://example.com --pages 5 --fail-on p0
 
 - **反焦虑分级 + 结构化修复项（`actionableIssues`）**：每条问题自带 `rule / severity / desc / fix / impact / autoFixScope`，配合 Coding Agent 按确认协议只改 `<head>` 不碰业务逻辑；
 - **P0 必改硬伤**：页面不可达、爬虫被 WAF/robots 拦截、误配 `noindex`、纯前端 CSR 空壳、**正文嵌套大尺寸 `<iframe>`（宽高 > 60% 或 `100%` 且正文不足）**；
-- **P1 重要优化**：**百度纯 ECDSA 证书握手风险（含双证书 TLS 1.2 RSA 回退判定）**、**多套百度站长验证冲突与验证文件 404**、**官网内容资产层偏薄（sitemap ≤ 10 页且内容页 ≤ 1）**、**占位标题（`Untitled`/`未命名`/`index` 等）**、**`<title>` 超 64 显示字节（32 汉字）或 3× 堆词**、**多页重复 `<title>`**、`meta keywords` 堆砌、`<title>`/`<h1>` 脱节、**URL 路径含大写或冗余追踪参数**、`llms.txt`/`sitemap.xml` 口径漂移；
-- **选配轻提示（`optional`）**：中文页 `<meta name="dateUpdate">`、`Organization` 实体完整度与 `Article.author` 署名建议、首页统计脚本提示、HTML 前 1024 字节 `<meta charset>`、`applicable-device`、`llms.txt`、`ai_discovery` 等，绝不误伤 `--fail-on p0` 门禁；
+- **P1 重要优化**：**百度纯 ECDSA 证书握手风险（含双证书 TLS 1.2 RSA 回退判定）**、**多套百度站长验证冲突与验证文件 404**、**官网内容资产层偏薄（sitemap ≤ 10 页且内容页 ≤ 1）**、**占位标题（`Untitled`/`未命名`/`index` 等）**、**`<title>` 3× 重复堆词**、**多页重复 `<title>`**、`meta keywords` 堆砌、`<title>`/`<h1>` 脱节、**URL 路径含大写或冗余追踪参数**、`llms.txt`/`sitemap.xml` 口径漂移；
+- **选配轻提示（`optional`）**：**`<title>` 显示宽度超 64/72 显示字节**（按 ASCII=1、全角=2 计算，不因中英混合 33–39 字符误报；不影响收录与排名，仅在已有排名后影响展示截断与点击率）、中文页 `<meta name="dateUpdate">`、`Organization` 实体完整度与 `Article.author` 署名建议、首页统计脚本提示、HTML 前 1024 字节 `<meta charset>`、`applicable-device`、`llms.txt`、`ai_discovery` 等，绝不误伤 `--fail-on p0` 门禁；
 - **统一错误分层（`err_class: "user" | "system"`）**：参数/文件/SSRF/配额类问题归 `user` 并给可执行引导，网络超时与远端 5xx 归 `system` 并附可追踪 `error_id`。
 
 ### 2. 页面子链回扫（`keygeo links`）

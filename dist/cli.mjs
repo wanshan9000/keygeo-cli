@@ -11897,8 +11897,17 @@ function runAuxiliaryCrawlabilityChecks(input) {
 
 // ../../apps/web/lib/key-social-hub/geo/website-check/supplemental.ts
 var BAIDU_VERIFY_CODE_RE = /^[a-zA-Z0-9_-]{4,64}$/;
-var BAIDU_TITLE_MAX_CHARS = 32;
+var BAIDU_TITLE_MAX_DISPLAY_BYTES = 64;
+var BAIDU_TITLE_SEVERE_DISPLAY_BYTES = 72;
 var GLOBAL_TITLE_MAX_CHARS = 60;
+function calculateTitleDisplayBytes(text) {
+  let bytes = 0;
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0;
+    bytes += code <= 127 ? 1 : 2;
+  }
+  return bytes;
+}
 var SKIP_STATIC_ASSET_RE = /\.(?:png|jpe?g|gif|webp|svg|ico|css|js|mjs|map|woff2?|ttf|pdf|zip|tar|gz|mp4|mp3|xml|json|txt)$/i;
 var CONTENT_PATH_RE = /\/(?:blog|news|articles?|posts?|guides?|geo-guide|docs?|wiki|knowledge|cases?|customers?|stories|resources?|faq|faqs|help|research|reports?|insights?|academy|learn|glossary|compare|vs|columns?|zhuanlan|wenzhang|anli|zixun|baike)(?:\/|$)/i;
 var SITEMAP_INDEX_RE = /<sitemapindex\b/i;
@@ -11916,6 +11925,40 @@ function classifyTlsKeyType(input) {
   if (typeof input.bits === "number" && input.bits >= 1024) return "rsa";
   if (typeof input.bits === "number" && input.bits > 0 && input.bits <= 521) return "ecdsa";
   return "unknown";
+}
+function summarizeSitemapContentMetrics(rawSitemap) {
+  if (!rawSitemap) {
+    return { isIndex: false, sitemapUrlCount: null, contentPageCount: null, contentPathSample: [] };
+  }
+  if (SITEMAP_INDEX_RE.test(rawSitemap.slice(0, 4e3))) {
+    return { isIndex: true, sitemapUrlCount: null, contentPageCount: null, contentPathSample: [] };
+  }
+  if (!usableUrlSitemap(rawSitemap)) {
+    return { isIndex: false, sitemapUrlCount: null, contentPageCount: null, contentPathSample: [] };
+  }
+  const slice = rawSitemap.slice(0, 2e5);
+  const uniquePaths = /* @__PURE__ */ new Set();
+  const contentPaths = /* @__PURE__ */ new Set();
+  SITEMAP_LOC_RE2.lastIndex = 0;
+  let match;
+  let scanned = 0;
+  while ((match = SITEMAP_LOC_RE2.exec(slice)) !== null && scanned < 500) {
+    scanned += 1;
+    try {
+      const parsed = new URL(match[1].trim());
+      if (SKIP_STATIC_ASSET_RE.test(parsed.pathname)) continue;
+      const normPath = parsed.pathname.replace(/\/+$/, "") || "/";
+      uniquePaths.add(normPath);
+      if (CONTENT_PATH_RE.test(normPath)) contentPaths.add(normPath);
+    } catch {
+    }
+  }
+  return {
+    isIndex: false,
+    sitemapUrlCount: uniquePaths.size,
+    contentPageCount: contentPaths.size,
+    contentPathSample: [...contentPaths].slice(0, 3)
+  };
 }
 function extractBaiduVerifyCodes(doc) {
   return getAllHtmlMetaContents(doc, "baidu-site-verification", 10);
@@ -12193,7 +12236,8 @@ function evaluateContentLayerDepth(input) {
   }
   const sampledContentPages = input.extraPages.filter((p) => ["article", "faq", "docs"].includes(p.kind)).length;
   const rawSitemap = input.sitemapHtml;
-  if (rawSitemap && SITEMAP_INDEX_RE.test(rawSitemap.slice(0, 4e3))) {
+  const sitemapStats = summarizeSitemapContentMetrics(rawSitemap);
+  if (sitemapStats.isIndex) {
     return {
       ...base,
       status: "unknown",
@@ -12201,26 +12245,9 @@ function evaluateContentLayerDepth(input) {
       evidence: ev("\u7AD9\u70B9\u5730\u56FE\u7C7B\u578B", "sitemapindex\uFF08\u591A\u6587\u4EF6\u7D22\u5F15\uFF09")
     };
   }
-  if (rawSitemap && usableUrlSitemap(rawSitemap)) {
-    const slice = rawSitemap.slice(0, 2e5);
-    const uniquePaths = /* @__PURE__ */ new Set();
-    const contentPaths = /* @__PURE__ */ new Set();
-    SITEMAP_LOC_RE2.lastIndex = 0;
-    let match;
-    let scanned = 0;
-    while ((match = SITEMAP_LOC_RE2.exec(slice)) !== null && scanned < 500) {
-      scanned += 1;
-      try {
-        const parsed = new URL(match[1].trim());
-        if (SKIP_STATIC_ASSET_RE.test(parsed.pathname)) continue;
-        const normPath = parsed.pathname.replace(/\/+$/, "") || "/";
-        uniquePaths.add(normPath);
-        if (CONTENT_PATH_RE.test(normPath)) contentPaths.add(normPath);
-      } catch {
-      }
-    }
-    const sitemapUrlCount = uniquePaths.size;
-    const contentUrlCount = contentPaths.size;
+  if (sitemapStats.sitemapUrlCount !== null && sitemapStats.contentPageCount !== null) {
+    const sitemapUrlCount = sitemapStats.sitemapUrlCount;
+    const contentUrlCount = sitemapStats.contentPageCount;
     if (sitemapUrlCount > 0 && sitemapUrlCount <= 10 && contentUrlCount <= 1 && sampledContentPages <= 1) {
       return {
         ...base,
@@ -12228,7 +12255,7 @@ function evaluateContentLayerDepth(input) {
         result: `\u5168\u7AD9\u53EF\u7D22\u5F15\u9875\u9762\u4EC5 ${sitemapUrlCount} \u9875\uFF0C\u5176\u4E2D\u5185\u5BB9/\u6307\u5357/\u6848\u4F8B\u7C7B\u9875\u9762\u4EC5 ${contentUrlCount} \u9875\uFF0C\u51E0\u4E4E\u5168\u90E8\u4E3A\u4EA7\u54C1\u6216\u8F6C\u5316\u9875\uFF0C\u7F3A\u5C11\u627F\u63A5\u884C\u4E1A\u641C\u7D22\u7684\u5185\u5BB9\u8D44\u4EA7\u5C42`,
         evidence: [
           ...ev("sitemap \u9875\u9762\u603B\u6570", `${sitemapUrlCount} \u9875`),
-          ...ev("\u5185\u5BB9\u578B\u8DEF\u5F84\u6570", `${contentUrlCount} \u9875\uFF08${[...contentPaths].slice(0, 3).join("\u3001") || "\u65E0"}\uFF09`),
+          ...ev("\u5185\u5BB9\u578B\u8DEF\u5F84\u6570", `${contentUrlCount} \u9875\uFF08${sitemapStats.contentPathSample.join("\u3001") || "\u65E0"}\uFF09`),
           ...ev("\u9996\u9875\u5185\u5BB9\u680F\u76EE\u5165\u53E3", `${homeContentPaths.size} \u4E2A`)
         ]
       };
@@ -12274,31 +12301,49 @@ function evaluateTdkChinaSeo(input, isChinese) {
     key: "tdk_china_seo",
     title: "\u8DE8\u5F15\u64CE TDK / H1 / \u5173\u952E\u8BCD\u4E0E\u79FB\u52A8\u9002\u914D",
     category: "china_seo",
-    impact: "\u4E2D\u6587\u641C\u7D22\u7ED3\u679C\u9875\uFF08\u5982\u767E\u5EA6\uFF09\u901A\u5E38\u5728 32 \u5B57\u5DE6\u53F3\u622A\u65AD\u8FC7\u957F\u6807\u9898\uFF1B\u6807\u9898\u91CD\u590D\u5806\u8BCD\u3001keywords \u5806\u780C\u6216 Title \u4E0E H1 \u4E3B\u9898\u8131\u8282\u4F1A\u964D\u4F4E\u68C0\u7D22\u7406\u89E3\u5EA6\u4E0E\u70B9\u51FB\u7387\u3002",
-    recommendation: '\u4E2D\u6587\u7AD9\u5EFA\u8BAE\u5C06\u6838\u5FC3\u9875\u9762 <title> \u63A7\u5236\u5728 26\u201330 \u5B57\u5E76\u5C06\u6838\u5FC3\u4E1A\u52A1\u8BCD\u524D\u7F6E\uFF0C\u907F\u514D\u540C\u4E00\u8BCD\u91CD\u590D \u22653 \u6B21\uFF1Bkeywords \u63A7\u5236\u5728 5\u20138 \u8BCD\u4EE5\u5185\uFF0C\u5E76\u8865\u9F50 <meta name="applicable-device" content="pc,mobile">\u3002'
+    impact: "\u641C\u7D22\u5F15\u64CE\u5BF9 <title> \u957F\u5EA6\u65E0\u6536\u5F55\u6216\u6392\u540D\u786C\u9650\u5236\uFF0C\u4EC5\u6309\u50CF\u7D20/\u663E\u793A\u5BBD\u5EA6\u5728\u7ED3\u679C\u9875\u622A\u65AD\u6216\u6539\u5199\uFF08\u5168\u89D2\u6C49\u5B57\u5360 2 \u663E\u793A\u5B57\u8282\u3001\u82F1\u6587/\u6570\u5B57\u5360 1 \u663E\u793A\u5B57\u8282\uFF1B\u684C\u9762\u5355\u884C\u7EA6 64 \u5B57\u8282\u3001\u79FB\u52A8\u4E24\u884C\u7EA6 64\u201372 \u5B57\u8282\uFF09\uFF1B\u6807\u9898\u91CD\u590D\u5806\u8BCD\u3001keywords \u5806\u780C\u6216 Title \u4E0E H1 \u4E3B\u9898\u8131\u8282\u5219\u4F1A\u76F4\u63A5\u964D\u4F4E\u68C0\u7D22\u7406\u89E3\u5EA6\u3002",
+    recommendation: '\u4E2D\u6587\u7AD9\u5EFA\u8BAE\u6309\u663E\u793A\u5BBD\u5EA6\u63A7\u5236 <title>\uFF08\u5B89\u5168\u57FA\u51C6 \u2264 64 \u663E\u793A\u5B57\u8282\uFF0C\u7EA6 32 \u4E2A\u7B49\u6548\u6C49\u5B57\uFF1B\u4E2D\u82F1\u6DF7\u5408 33\u201339 \u5B57\u7B26\u82E5\u672A\u8D85\u5BBD\u65E0\u9700\u786C\u5220\u5356\u70B9\uFF09\uFF0C\u5C06\u6838\u5FC3\u641C\u7D22\u8BCD\u4E0E\u5356\u70B9\u524D\u7F6E\uFF1B\u907F\u514D\u540C\u4E00\u8BCD\u91CD\u590D \u22653 \u6B21\uFF0Ckeywords \u63A7\u5236\u5728 5\u20138 \u8BCD\u4EE5\u5185\uFF0C\u5E76\u8865\u9F50 <meta name="applicable-device" content="pc,mobile">\u3002'
   };
   const doc = input.homeDoc;
   if (!doc) {
     return { ...base, status: "unknown", result: "\u7F3A\u5C11\u9996\u9875\u771F\u5B9E HTML\uFF0C\u672A\u68C0\u67E5 TDK \u4E0E\u79FB\u52A8\u9002\u914D\u89C4\u5219", evidence: [] };
   }
   const title = (doc.title ?? "").trim();
+  const titleDisplayBytes = calculateTitleDisplayBytes(title);
   const h1 = (doc.headings.find((h) => h.level === 1)?.text ?? "").trim();
   const keywordsRaw = (getHtmlMetaContent(doc, "keywords") ?? "").trim();
   const keywordsList = keywordsRaw ? splitMetaKeywords(keywordsRaw) : [];
   const applicableDevice = (getHtmlMetaContent(doc, "applicable-device") ?? "").trim();
-  const maxTitleChars = isChinese ? BAIDU_TITLE_MAX_CHARS : GLOBAL_TITLE_MAX_CHARS;
   const notes = [];
   const proofs = [];
-  if (title.length > maxTitleChars) {
-    notes.push(`\u9996\u9875 <title> \u957F\u5EA6\u4E3A ${title.length} \u5B57\uFF08\u8D85\u8FC7${isChinese ? "\u767E\u5EA6\u5EFA\u8BAE\u4E0A\u9650 32 \u5B57" : "\u5EFA\u8BAE\u4E0A\u9650 60 \u5B57\u7B26"}\uFF0C\u641C\u7D22\u7ED3\u679C\u6613\u88AB\u622A\u65AD\uFF09`);
-    proofs.push(...ev("\u9996\u9875\u6807\u9898\u957F\u5EA6", `${title.length} \u5B57\uFF1A${title.slice(0, 60)}`));
+  if (isChinese) {
+    const eqCjk = (titleDisplayBytes / 2).toFixed(1);
+    if (titleDisplayBytes > BAIDU_TITLE_SEVERE_DISPLAY_BYTES) {
+      notes.push(
+        `\u9996\u9875 <title> \u663E\u793A\u5BBD\u5EA6\u4E3A ${titleDisplayBytes} \u5B57\u8282\uFF08${title.length} \u5B57\u7B26\uFF0C\u7EA6 ${eqCjk} \u7B49\u6548\u6C49\u5B57\uFF0C\u8D85\u8FC7\u684C\u9762\u5355\u884C 64 \u4E0E\u79FB\u52A8\u4E24\u884C 72 \u663E\u793A\u5B57\u8282\uFF09\uFF0C\u767E\u5EA6\u4E0E Google \u5747\u6613\u622A\u65AD\u540E\u534A\u6BB5\u5356\u70B9\uFF08\u4E0D\u5F71\u54CD\u6536\u5F55\u4E0E\u6392\u540D\uFF0C\u4EC5\u5F71\u54CD\u70B9\u51FB\u7387\uFF09`
+      );
+      proofs.push(...ev("\u9996\u9875\u6807\u9898\u5BBD\u5EA6", `${titleDisplayBytes} \u663E\u793A\u5B57\u8282 / ${title.length} \u5B57\u7B26\uFF1A${title.slice(0, 60)}`));
+    } else if (titleDisplayBytes > BAIDU_TITLE_MAX_DISPLAY_BYTES) {
+      notes.push(
+        `\u9996\u9875 <title> \u663E\u793A\u5BBD\u5EA6\u4E3A ${titleDisplayBytes} \u5B57\u8282\uFF08${title.length} \u5B57\u7B26\uFF0C\u7EA6 ${eqCjk} \u7B49\u6548\u6C49\u5B57\uFF0C\u7565\u8D85\u684C\u9762\u5355\u884C 64 \u663E\u793A\u5B57\u8282\uFF09\uFF0C\u684C\u9762\u7AEF\u53EF\u80FD\u88C1\u6389\u672B\u5C3E\u54C1\u724C\u540E\u7F00\uFF0C\u79FB\u52A8\u7AEF\u4E24\u884C\u901A\u5E38\u5B8C\u6574\uFF08\u4E0D\u5F71\u54CD\u6536\u5F55\u4E0E\u6392\u540D\uFF0C\u4E0D\u5FC5\u4E3A\u51D1\u5B57\u6570\u5220\u6838\u5FC3\u5356\u70B9\uFF09`
+      );
+      proofs.push(...ev("\u9996\u9875\u6807\u9898\u5BBD\u5EA6", `${titleDisplayBytes} \u663E\u793A\u5B57\u8282 / ${title.length} \u5B57\u7B26\uFF1A${title.slice(0, 60)}`));
+    }
+  } else if (title.length > GLOBAL_TITLE_MAX_CHARS) {
+    notes.push(`\u9996\u9875 <title> \u957F\u5EA6\u4E3A ${title.length} \u5B57\u7B26\uFF08\u8D85\u8FC7\u5EFA\u8BAE\u663E\u793A\u4E0A\u9650 ${GLOBAL_TITLE_MAX_CHARS} \u5B57\u7B26\uFF0C\u684C\u9762\u641C\u7D22\u7ED3\u679C\u53EF\u80FD\u622A\u65AD\u5C3E\u90E8\uFF0C\u4E0D\u5F71\u54CD\u6536\u5F55\u4E0E\u6392\u540D\uFF09`);
+    proofs.push(...ev("\u9996\u9875\u6807\u9898\u957F\u5EA6", `${title.length} \u5B57\u7B26\uFF1A${title.slice(0, 60)}`));
   }
   if (isChinese && input.extraPages.length > 0) {
-    const overSubpages = input.extraPages.map((p) => ({ url: p.url, len: (p.doc.title ?? "").trim().length })).filter((p) => p.len > BAIDU_TITLE_MAX_CHARS);
+    const overSubpages = input.extraPages.map((p) => {
+      const subTitle = (p.doc.title ?? "").trim();
+      return { url: p.url, len: subTitle.length, displayBytes: calculateTitleDisplayBytes(subTitle) };
+    }).filter((p) => p.displayBytes > BAIDU_TITLE_MAX_DISPLAY_BYTES);
     if (overSubpages.length > 0) {
-      const maxLen = Math.max(...overSubpages.map((p) => p.len));
-      notes.push(`\u62BD\u6837\u5185\u9875\u4E2D\u6709 ${overSubpages.length}/${input.extraPages.length} \u9875 <title> \u8D85\u8FC7 32 \u5B57\uFF08\u6700\u957F ${maxLen} \u5B57\uFF09`);
-      proofs.push(...ev("\u8D85\u957F\u5185\u9875\u62BD\u6837", overSubpages.slice(0, 2).map((p) => `${p.len}\u5B57 ${p.url}`).join("\uFF1B")));
+      const maxBytes = Math.max(...overSubpages.map((p) => p.displayBytes));
+      const severeCount = overSubpages.filter((p) => p.displayBytes > BAIDU_TITLE_SEVERE_DISPLAY_BYTES).length;
+      const scopeHint = severeCount > 0 ? `\u5176\u4E2D ${severeCount} \u9875\u8D85 72 \u5B57\u8282\u6613\u5728\u684C\u9762\u4E0E\u79FB\u52A8\u7AEF\u622A\u65AD\u540E\u534A\u6BB5\u5356\u70B9` : "\u4E3B\u8981\u5F71\u54CD\u684C\u9762\u5355\u884C\u672B\u5C3E\u54C1\u724C\u540E\u7F00\u5C55\u793A";
+      notes.push(`\u62BD\u6837\u5185\u9875\u4E2D\u6709 ${overSubpages.length}/${input.extraPages.length} \u9875 <title> \u8D85\u8FC7 64 \u663E\u793A\u5B57\u8282\uFF08\u6700\u957F ${maxBytes} \u5B57\u8282\uFF0C${scopeHint}\uFF0C\u4E0D\u5F71\u54CD\u6536\u5F55\u4E0E\u6392\u540D\uFF09`);
+      proofs.push(...ev("\u8D85\u5BBD\u5185\u9875\u62BD\u6837", overSubpages.slice(0, 2).map((p) => `${p.displayBytes}\u5B57\u8282/${p.len}\u5B57 ${p.url}`).join("\uFF1B")));
     }
   }
   const repeatedPhrase = title ? detectRepeatedTitlePhrase(title) : null;
@@ -12334,8 +12379,8 @@ function evaluateTdkChinaSeo(input, isChinese) {
   return {
     ...base,
     status: "pass",
-    result: `\u9996\u9875\u6807\u9898\uFF08${title.length} \u5B57\uFF09\u3001H1 \u6838\u5FC3\u8BCD\u5BF9\u9F50\u3001meta keywords\uFF08${keywordsList.length} \u8BCD\uFF09${isChinese ? "\u4E0E\u767E\u5EA6\u79FB\u52A8\u9002\u914D\u58F0\u660E" : ""}\u5747\u7B26\u5408\u89C4\u8303`,
-    evidence: ev("\u6807\u9898\u957F\u5EA6", `${title.length} \u5B57`)
+    result: `\u9996\u9875\u6807\u9898\uFF08${titleDisplayBytes} \u663E\u793A\u5B57\u8282 / ${title.length} \u5B57\u7B26\uFF09\u3001H1 \u6838\u5FC3\u8BCD\u5BF9\u9F50\u3001meta keywords\uFF08${keywordsList.length} \u8BCD\uFF09${isChinese ? "\u4E0E\u767E\u5EA6\u79FB\u52A8\u9002\u914D\u58F0\u660E" : ""}\u5747\u7B26\u5408\u89C4\u8303`,
+    evidence: ev("\u6807\u9898\u663E\u793A\u5BBD\u5EA6", `${titleDisplayBytes} \u663E\u793A\u5B57\u8282 / ${title.length} \u5B57\u7B26`)
   };
 }
 function evaluateBaiduDateUpdate(input, isChinese) {
@@ -12932,6 +12977,7 @@ async function collectWebsiteCheckSnapshot(requestedUrl, deps = {}) {
   const certificate = deps.certificate ?? ((url) => withProbe(deps, (signal2) => inspectWebsiteCertificate(url, { ...deps, signal: signal2 })));
   const resourceInspector = deps.resource ?? ((url) => withProbe(deps, (signal2) => inspectResource(url, { ...deps, signal: signal2 })));
   const linkInspector = deps.link ?? resourceInspector;
+  const homepageStartedAt = Date.now();
   const [homepage, certificateResult] = await Promise.all([
     capture(requestedUrl, capturePage, deps),
     withProbe(deps, () => certificate(requestedUrl)).catch((error) => {
@@ -12939,6 +12985,7 @@ async function collectWebsiteCheckSnapshot(requestedUrl, deps = {}) {
       return { status: "unknown", validTo: null, reason: "\u8BC1\u4E66\u68C0\u67E5\u5931\u8D25" };
     })
   ]);
+  const homepageResponseMs = homepage.page ? Math.max(1, Date.now() - homepageStartedAt) : null;
   await checkLease();
   if (homepage.reason === WEBSITE_TARGET_OUTSIDE) {
     return stopped(homepage, certificateResult);
@@ -12948,6 +12995,7 @@ async function collectWebsiteCheckSnapshot(requestedUrl, deps = {}) {
   const partial = {
     ...stopped(pending, certificateResult),
     homepage,
+    ...homepageResponseMs !== null ? { homepageResponseMs } : {},
     extraPages: selectableHome ? selectExtraPages(selectableHome).map((link) => ({ ...pending, kind: link.kind })) : [],
     resources: selectableHome ? selectResources(selectableHome).map((url) => ({ url, status: null, reason: pending.reason })) : []
   };
@@ -12997,7 +13045,8 @@ async function collectWebsiteCheckSnapshot(requestedUrl, deps = {}) {
     certificate: certificateResult,
     ...crawlerProbes ? { crawlerProbes } : {},
     ...llmsLinks ? { llmsLinks } : {},
-    ...baiduVerifyFiles.length ? { baiduVerifyFiles } : {}
+    ...baiduVerifyFiles.length ? { baiduVerifyFiles } : {},
+    ...homepageResponseMs !== null ? { homepageResponseMs } : {}
   };
 }
 
@@ -13071,7 +13120,8 @@ function buildWebsiteCheckReport(input) {
       total: input.checks.filter((check) => check.group === group.key).length,
       counts: countWebsiteCheckStatuses(input.checks.filter((check) => check.group === group.key))
     })),
-    ...input.supplementalChecks?.length ? { supplementalChecks: input.supplementalChecks } : {}
+    ...input.supplementalChecks?.length ? { supplementalChecks: input.supplementalChecks } : {},
+    ...input.metrics ? { metrics: input.metrics } : {}
   };
 }
 
@@ -13806,6 +13856,23 @@ function evaluateWebsiteCheck(snapshot, timing) {
     homeJsonLd: homeJsonLdParsed ? toSupplementalJsonLd(homeJsonLdParsed) : null,
     extraJsonLds: extraJsonLdParsed.map(toSupplementalJsonLd)
   });
+  const sitemapStats = summarizeSitemapContentMetrics(sitemapHtml);
+  const crawlerProbes = snapshot.crawlerProbes ?? [];
+  const baselineBodyLen = homeDoc ? homeDoc.bodyText.trim().length : 0;
+  const crawlerAllowedCount = crawlerProbes.length ? crawlerProbes.filter((probe) => crawlerVerdict(probe, baselineBodyLen).verdict === "ok").length : null;
+  const tlsKeyLabel = snapshot.certificate.keyType === "rsa" ? snapshot.certificate.bits ? `RSA ${snapshot.certificate.bits}` : "RSA" : snapshot.certificate.keyType === "ecdsa" ? snapshot.certificate.rsaFallbackSupported === true ? "ECDSA + RSA" : snapshot.certificate.curve ? `ECDSA ${snapshot.certificate.curve}` : "ECDSA" : null;
+  const metrics = {
+    homepageResponseMs: typeof snapshot.homepageResponseMs === "number" && Number.isFinite(snapshot.homepageResponseMs) ? Math.max(0, Math.round(snapshot.homepageResponseMs)) : null,
+    homepageHtmlBytes: home ? utf8Encoder.encode(home.html).byteLength : null,
+    bodyTextLength: homeDoc ? baselineBodyLen : null,
+    sitemapUrlCount: sitemapStats.sitemapUrlCount,
+    contentPageCount: sitemapStats.contentPageCount,
+    crawlerAllowedCount,
+    crawlerTotalCount: crawlerProbes.length || null,
+    schemaTypes: (homeJsonLdParsed?.types ?? []).slice(0, 12),
+    tlsKeyLabel,
+    isChineseSite: isChineseHome
+  };
   const byKey = new Map(checks.map((check) => [check.key, check]));
   return buildWebsiteCheckReport({
     requestedUrl: snapshot.requestedUrl,
@@ -13813,18 +13880,14 @@ function evaluateWebsiteCheck(snapshot, timing) {
     checkedAt: timing.checkedAt,
     durationMs: timing.durationMs,
     checks: WEBSITE_CHECK_DEFINITIONS.map((definition) => byKey.get(definition.key)),
-    supplementalChecks
+    supplementalChecks,
+    metrics
   });
 }
 
 // src/china-seo-checks.ts
 function calculateDisplayByteLength(text) {
-  let bytes = 0;
-  for (const ch of text) {
-    const code = ch.codePointAt(0) ?? 0;
-    bytes += code <= 127 ? 1 : 2;
-  }
-  return bytes;
+  return calculateTitleDisplayBytes(text);
 }
 var PLACEHOLDER_TITLE_EXACT = /* @__PURE__ */ new Set([
   "untitled",
@@ -13882,10 +13945,12 @@ function evaluateTdkAndKeywords(html, existingSignals, options = {}) {
   const tdkItem = checks.find((c) => c.key === "tdk_china_seo");
   const warnings = [];
   const suggestions = [];
+  const optionalMessages = [];
+  const optionalSuggestions = [];
   const actionableIssues = [];
   if (title && isPlaceholderTitle(title)) {
     const desc = `\u9875\u9762 <title> \u4E3A\u9ED8\u8BA4\u5360\u4F4D\u540D\u6216\u7EAF\u6587\u4EF6\u540D\uFF08\u201C${title}\u201D\uFF09\uFF0C\u4F1A\u4E25\u91CD\u5F71\u54CD\u767E\u5EA6\u4E0E AI \u6458\u8981\u8BC6\u522B`;
-    const fix = "\u5C06 <title> \u66FF\u6362\u4E3A\u5305\u542B\u300C\u6838\u5FC3\u4EA7\u54C1/\u670D\u52A1\u540D + \u54C1\u724C\u540D\u300D\u7684\u771F\u5B9E\u4E2D\u6587\u6807\u9898\uFF08\u2264 32 \u6C49\u5B57 / 64 \u663E\u793A\u5B57\u8282\uFF09";
+    const fix = "\u5C06 <title> \u66FF\u6362\u4E3A\u5305\u542B\u300C\u6838\u5FC3\u4EA7\u54C1/\u670D\u52A1\u540D + \u54C1\u724C\u540D\u300D\u7684\u771F\u5B9E\u4E2D\u6587\u6807\u9898\uFF08\u2264 64 \u663E\u793A\u5B57\u8282\uFF0C\u7EA6 32 \u4E2A\u7B49\u6548\u6C49\u5B57\uFF0C\u6838\u5FC3\u8BCD\u524D\u7F6E\uFF09";
     warnings.push(desc);
     suggestions.push(fix);
     actionableIssues.push({
@@ -13898,19 +13963,36 @@ function evaluateTdkAndKeywords(html, existingSignals, options = {}) {
       impact: "\u4EC5\u66F4\u65B0 <head> \u4E2D\u7684 <title>\uFF0C\u4E0D\u5F71\u54CD\u9875\u9762\u529F\u80FD\u4E0E\u6837\u5F0F",
       autoFixScope: "head_meta_only"
     });
-  } else if (isChinesePage && (title.length > BAIDU_TITLE_MAX_CHARS || titleBytes > 64) || !isChinesePage && title.length > 60) {
-    const desc = isChinesePage ? `<title> \u504F\u957F\uFF08${titleBytes} \u663E\u793A\u5B57\u8282 / ${title.length} \u5B57\u7B26\uFF0C\u8D85\u8FC7\u767E\u5EA6 64 \u5B57\u8282 / 32 \u6C49\u5B57\u63A8\u8350\u4E0A\u9650\uFF0C\u641C\u7D22\u7ED3\u679C\u6613\u88AB\u622A\u65AD\uFF09` : `<title> \u504F\u957F\uFF08${title.length} \u5B57\u7B26\uFF0C\u8D85\u8FC7 60 \u5B57\u7B26\u63A8\u8350\u4E0A\u9650\uFF09`;
-    const fix = "\u5EFA\u8BAE\u5C06 <title> \u7CBE\u7B80\u81F3 \u2264 64 \u663E\u793A\u5B57\u8282\uFF08\u7EA6 32 \u4E2A\u6C49\u5B57\u5185\uFF09\uFF0C\u5C06\u6700\u6838\u5FC3\u7684\u7528\u6237\u641C\u7D22\u8BCD\u524D\u7F6E";
-    warnings.push(desc);
-    suggestions.push(fix);
+  } else if (isChinesePage && titleBytes > BAIDU_TITLE_MAX_DISPLAY_BYTES) {
+    const eqCjk = (titleBytes / 2).toFixed(1);
+    const isSevere = titleBytes > BAIDU_TITLE_SEVERE_DISPLAY_BYTES;
+    const desc = isSevere ? `<title> \u663E\u793A\u5BBD\u5EA6\u504F\u957F\uFF08${titleBytes} \u663E\u793A\u5B57\u8282 / ${title.length} \u5B57\u7B26\uFF0C\u7EA6 ${eqCjk} \u7B49\u6548\u6C49\u5B57\uFF0C\u8D85\u8FC7\u684C\u9762\u5355\u884C 64 \u4E0E\u79FB\u52A8\u4E24\u884C 72 \u663E\u793A\u5B57\u8282\uFF09\uFF0C\u767E\u5EA6\u4E0E Google \u641C\u7D22\u7ED3\u679C\u5747\u6613\u622A\u65AD\u540E\u534A\u6BB5\u5356\u70B9\uFF08\u4E0D\u5F71\u54CD\u6536\u5F55\u4E0E\u6392\u540D\uFF0C\u4EC5\u5F71\u54CD\u70B9\u51FB\u7387\uFF09` : `<title> \u663E\u793A\u5BBD\u5EA6\u7565\u8D85\u684C\u9762\u5355\u884C\u57FA\u51C6\uFF08${titleBytes} \u663E\u793A\u5B57\u8282 / ${title.length} \u5B57\u7B26\uFF0C\u7EA6 ${eqCjk} \u7B49\u6548\u6C49\u5B57\uFF09\uFF0C\u684C\u9762\u5355\u884C\u53EF\u80FD\u88C1\u6389\u672B\u5C3E\u54C1\u724C\u540E\u7F00\uFF0C\u79FB\u52A8\u4E24\u884C\u901A\u5E38\u5B8C\u6574\uFF08\u4E0D\u5F71\u54CD\u6536\u5F55\u4E0E\u6392\u540D\uFF09`;
+    const fix = isSevere ? "\u4F18\u5148\u786E\u4FDD\u6838\u5FC3\u641C\u7D22\u8BCD\u4E0E\u6838\u5FC3\u5356\u70B9\u4F4D\u4E8E\u524D 30 \u4E2A\u7B49\u6548\u6C49\u5B57\uFF08\u2264 60 \u663E\u793A\u5B57\u8282\uFF09\uFF1B\u5DF2\u6709\u81EA\u7136\u6392\u540D\u540E\u518D\u7CBE\u7B80\u81F3 \u2264 64\u201372 \u663E\u793A\u5B57\u8282\u4EE5\u63D0\u5347\u70B9\u51FB\u7387" : "\u786E\u4FDD\u6838\u5FC3\u641C\u7D22\u8BCD\u4E0E\u5356\u70B9\u4F4D\u4E8E\u524D\u534A\u6BB5\u5373\u53EF\uFF0C\u4E0D\u5FC5\u4E3A\u51D1 32 \u5B57\u786C\u5220\u6838\u5FC3\u4FE1\u606F\uFF1B\u5982\u9700\u684C\u9762\u7AEF\u5B8C\u6574\u9732\u51FA\u54C1\u724C\u540E\u7F00\u53EF\u5FAE\u8C03\u81F3 \u2264 64 \u663E\u793A\u5B57\u8282";
+    optionalMessages.push(desc);
+    optionalSuggestions.push(fix);
     actionableIssues.push({
       rule: "title_byte_length",
-      severity: "p1",
+      severity: "optional",
       source: issueSource,
       url: issueUrl,
       desc,
       fix,
-      impact: "\u4EC5\u66F4\u65B0 <head> \u4E2D\u7684 <title>\uFF0C\u4E0D\u5F71\u54CD\u9875\u9762\u529F\u80FD\u4E0E\u6837\u5F0F",
+      impact: "\u4EC5\u5FAE\u8C03 <head> \u4E2D\u7684 <title> \u5C55\u793A\u6587\u6848\uFF0C\u4E0D\u5F71\u54CD\u6536\u5F55\u3001\u6392\u540D\u6216\u9875\u9762\u529F\u80FD",
+      autoFixScope: "head_meta_only"
+    });
+  } else if (!isChinesePage && title.length > GLOBAL_TITLE_MAX_CHARS) {
+    const desc = `<title> \u504F\u957F\uFF08${title.length} \u5B57\u7B26\uFF0C\u8D85\u8FC7\u5EFA\u8BAE\u663E\u793A\u4E0A\u9650 ${GLOBAL_TITLE_MAX_CHARS} \u5B57\u7B26\uFF0C\u684C\u9762\u641C\u7D22\u7ED3\u679C\u53EF\u80FD\u622A\u65AD\u5C3E\u90E8\uFF0C\u4E0D\u5F71\u54CD\u6536\u5F55\u4E0E\u6392\u540D\uFF09`;
+    const fix = `\u786E\u4FDD\u6838\u5FC3\u641C\u7D22\u8BCD\u524D\u7F6E\uFF0C\u9700\u8981\u4F18\u5316\u70B9\u51FB\u7387\u65F6\u53EF\u7CBE\u7B80\u81F3 \u2264 ${GLOBAL_TITLE_MAX_CHARS} \u5B57\u7B26`;
+    optionalMessages.push(desc);
+    optionalSuggestions.push(fix);
+    actionableIssues.push({
+      rule: "title_byte_length",
+      severity: "optional",
+      source: issueSource,
+      url: issueUrl,
+      desc,
+      fix,
+      impact: "\u4EC5\u5FAE\u8C03 <head> \u4E2D\u7684 <title> \u5C55\u793A\u6587\u6848\uFF0C\u4E0D\u5F71\u54CD\u6536\u5F55\u3001\u6392\u540D\u6216\u9875\u9762\u529F\u80FD",
       autoFixScope: "head_meta_only"
     });
   }
@@ -13965,14 +14047,16 @@ function evaluateTdkAndKeywords(html, existingSignals, options = {}) {
   }
   const missingApplicableDevice = isChinesePage && !applicableDevice;
   if (missingApplicableDevice) {
+    const desc = "\u4E2D\u6587\u9875\u9762\u672A\u68C0\u6D4B\u5230\u767E\u5EA6 applicable-device \u79FB\u52A8\u9002\u914D\u58F0\u660E";
     const fix = '\u4E2D\u6587\u54CD\u5E94\u5F0F\u7AD9\u70B9\u5EFA\u8BAE\u5728 <head> \u8865\u5145 <meta name="applicable-device" content="pc,mobile" /> \u4FBF\u4E8E\u767E\u5EA6\u8BC6\u522B\u9002\u914D\u7C7B\u578B';
-    suggestions.push(fix);
+    optionalMessages.push(desc);
+    optionalSuggestions.push(fix);
     actionableIssues.push({
       rule: "meta_applicable_device",
       severity: "optional",
       source: issueSource,
       url: issueUrl,
-      desc: "\u4E2D\u6587\u9875\u9762\u672A\u68C0\u6D4B\u5230\u767E\u5EA6 applicable-device \u79FB\u52A8\u9002\u914D\u58F0\u660E",
+      desc,
       fix,
       impact: "\u4EC5\u5728 <head> \u65B0\u589E\u4E00\u6761 meta \u6807\u7B7E\uFF0C\u4E0D\u5F71\u54CD\u73B0\u6709\u529F\u80FD\u4E0E\u5E03\u5C40",
       autoFixScope: "head_meta_only"
@@ -13981,6 +14065,7 @@ function evaluateTdkAndKeywords(html, existingSignals, options = {}) {
   const details = {
     titleLength: title.length,
     titleDisplayBytes: titleBytes,
+    titleEquivalentCjk: Number((titleBytes / 2).toFixed(1)),
     isPlaceholderTitle: Boolean(title && isPlaceholderTitle(title)),
     keywordsCount: keywordsList.length,
     keywordsChars: keywordsRaw.length,
@@ -13988,25 +14073,26 @@ function evaluateTdkAndKeywords(html, existingSignals, options = {}) {
     hasApplicableDevice: Boolean(applicableDevice)
   };
   if (warnings.length > 0) {
+    const summaryText = optionalMessages.length > 0 ? `${warnings.join("\uFF1B")}\uFF1B\u9009\u914D\u63D0\u793A\uFF1A${optionalMessages.join("\uFF1B")}` : warnings.join("\uFF1B");
     return {
       key: "tdk_keywords_audit",
       title: "\u8DE8\u5F15\u64CE TDK / H1 / meta keywords \u5408\u89C4\u4F53\u68C0",
       status: "warn",
       severity: "p1",
-      summary: warnings.join("\uFF1B"),
-      recommendation: suggestions.join("\uFF1B"),
+      summary: summaryText,
+      recommendation: [...suggestions, ...optionalSuggestions].join("\uFF1B"),
       details,
       actionableIssues
     };
   }
-  if (missingApplicableDevice) {
+  if (optionalMessages.length > 0) {
     return {
       key: "tdk_keywords_audit",
       title: "\u8DE8\u5F15\u64CE TDK / H1 / meta keywords \u5408\u89C4\u4F53\u68C0",
       status: "info",
       severity: "optional",
-      summary: `\u6807\u9898\uFF08${titleBytes} \u663E\u793A\u5B57\u8282 / ${title.length} \u5B57\u7B26\uFF09\u3001H1 \u4E0E meta keywords\uFF08${keywordsList.length} \u8BCD\uFF09\u5747\u7B26\u5408\u8DE8\u5F15\u64CE\u89C4\u8303\uFF1B\u672A\u68C0\u6D4B\u5230\u767E\u5EA6 applicable-device \u58F0\u660E`,
-      recommendation: suggestions.join("\uFF1B"),
+      summary: `\u65E0 P1 \u7EA7 TDK \u786C\u4F24\uFF1B\u9009\u914D\u63D0\u793A\uFF1A${optionalMessages.join("\uFF1B")}`,
+      recommendation: optionalSuggestions.join("\uFF1B"),
       details,
       actionableIssues
     };
@@ -14646,12 +14732,15 @@ async function auditSingleSubpage(target, options) {
       if (!canonical) issues.push({ severity: "optional", code: "SUBPAGE_NO_CANONICAL", message: "\u672A\u58F0\u660E canonical \u89C4\u8303\u94FE\u63A5" });
       if (!hasJsonLd) issues.push({ severity: "optional", code: "SUBPAGE_NO_JSONLD", message: "\u672A\u68C0\u6D4B\u5230 JSON-LD \u7ED3\u6784\u5316\u6570\u636E" });
       if (isChineseHtmlDocument(signals)) {
-        const titleLen = (signals.title ?? "").trim().length;
-        if (titleLen > BAIDU_TITLE_MAX_CHARS) {
+        const trimmedSubTitle = (signals.title ?? "").trim();
+        const titleDisplayBytes = calculateTitleDisplayBytes(trimmedSubTitle);
+        if (titleDisplayBytes > BAIDU_TITLE_MAX_DISPLAY_BYTES) {
+          const eqCjk = (titleDisplayBytes / 2).toFixed(1);
+          const isSevere = titleDisplayBytes > BAIDU_TITLE_SEVERE_DISPLAY_BYTES;
           issues.push({
             severity: "optional",
             code: "SUBPAGE_TITLE_TOO_LONG",
-            message: `\u9875\u9762 <title> \u4E3A ${titleLen} \u5B57\uFF08\u8D85\u8FC7\u767E\u5EA6\u5EFA\u8BAE\u4E0A\u9650 ${BAIDU_TITLE_MAX_CHARS} \u5B57\uFF0C\u7ED3\u679C\u9875\u6613\u88AB\u622A\u65AD\uFF09`
+            message: isSevere ? `\u9875\u9762 <title> \u5BBD\u5EA6\u4E3A ${titleDisplayBytes} \u663E\u793A\u5B57\u8282\uFF08${trimmedSubTitle.length} \u5B57\u7B26\uFF0C\u7EA6 ${eqCjk} \u7B49\u6548\u6C49\u5B57\uFF0C\u8D85 72 \u5B57\u8282\uFF09\uFF0C\u684C\u9762\u4E0E\u79FB\u52A8\u7AEF\u5747\u6613\u622A\u65AD\u540E\u534A\u6BB5\u5356\u70B9\uFF08\u4E0D\u5F71\u54CD\u6536\u5F55\u4E0E\u6392\u540D\uFF0C\u4EC5\u5F71\u54CD\u70B9\u51FB\u7387\uFF09` : `\u9875\u9762 <title> \u5BBD\u5EA6\u4E3A ${titleDisplayBytes} \u663E\u793A\u5B57\u8282\uFF08${trimmedSubTitle.length} \u5B57\u7B26\uFF0C\u7EA6 ${eqCjk} \u7B49\u6548\u6C49\u5B57\uFF09\uFF0C\u684C\u9762\u5355\u884C\u53EF\u80FD\u88C1\u6389\u672B\u5C3E\u54C1\u724C\u540E\u7F00\uFF0C\u79FB\u52A8\u4E24\u884C\u901A\u5E38\u5B8C\u6574\uFF08\u4E0D\u5F71\u54CD\u6536\u5F55\u4E0E\u6392\u540D\uFF09`
           });
         }
         if (!getHtmlMetaContent(signals, "dateUpdate")) {
@@ -14792,7 +14881,7 @@ async function runKeygeoWebsiteAudit(input) {
     const homeTitle = (homeSignals.title ?? "").trim();
     if (homeTitle && isPlaceholderTitle(homeTitle)) {
       const desc = `\u9875\u9762 <title> \u4E3A\u9ED8\u8BA4\u5360\u4F4D\u540D\u6216\u7EAF\u6587\u4EF6\u540D\uFF08\u201C${homeTitle}\u201D\uFF09\uFF0C\u4F1A\u4E25\u91CD\u5F71\u54CD\u767E\u5EA6\u4E0E AI \u6458\u8981\u8BC6\u522B`;
-      const fix = "\u5C06 <title> \u66FF\u6362\u4E3A\u5305\u542B\u300C\u6838\u5FC3\u4EA7\u54C1/\u670D\u52A1\u540D + \u54C1\u724C\u540D\u300D\u7684\u771F\u5B9E\u4E2D\u6587\u6807\u9898\uFF08\u2264 32 \u6C49\u5B57 / 64 \u663E\u793A\u5B57\u8282\uFF09";
+      const fix = "\u5C06 <title> \u66FF\u6362\u4E3A\u5305\u542B\u300C\u6838\u5FC3\u4EA7\u54C1/\u670D\u52A1\u540D + \u54C1\u724C\u540D\u300D\u7684\u771F\u5B9E\u4E2D\u6587\u6807\u9898\uFF08\u2264 64 \u663E\u793A\u5B57\u8282\uFF0C\u7EA6 32 \u4E2A\u7B49\u6548\u6C49\u5B57\uFF0C\u6838\u5FC3\u8BCD\u524D\u7F6E\uFF09";
       p1Issues.push({
         key: "title_placeholder",
         title: "\u9875\u9762\u6807\u9898\u5360\u4F4D\u540D\u68C0\u67E5",
@@ -15054,7 +15143,7 @@ function runKeygeoLocalHtmlAudit(input) {
         source: "local_file",
         url: effectiveUrl,
         desc: "\u7F3A\u5C11 <title> \u6807\u7B7E\uFF0C\u5F71\u54CD\u767E\u5EA6\u4E0E AI \u641C\u7D22\u6536\u5F55\u548C\u6807\u9898\u5C55\u73B0",
-        fix: "\u5728 <head> \u4E2D\u8865\u5145 1 \u6761\u7B80\u6D01\u552F\u4E00\u7684 <title>\uFF08\u2264 32 \u6C49\u5B57 / 64 \u663E\u793A\u5B57\u8282\uFF09",
+        fix: "\u5728 <head> \u4E2D\u8865\u5145 1 \u6761\u7B80\u6D01\u552F\u4E00\u7684 <title>\uFF08\u2264 64 \u663E\u793A\u5B57\u8282\uFF0C\u7EA6 32 \u4E2A\u7B49\u6548\u6C49\u5B57\uFF0C\u6838\u5FC3\u8BCD\u524D\u7F6E\uFF09",
         impact: "\u4EC5\u66F4\u65B0 <head> \u4E2D\u7684 <title>\uFF0C\u4E0D\u5F71\u54CD\u73B0\u6709\u529F\u80FD",
         autoFixScope: "head_meta_only"
       },
