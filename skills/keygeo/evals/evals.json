@@ -1,6 +1,6 @@
 {
   "skill_name": "keygeo",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "evals": [
     {
       "id": 1,
@@ -36,6 +36,12 @@
       "id": 6,
       "prompt": "帮我分析下服务器日志 ./access.log，看看是不是 WAF 误杀了豆包、DeepSeek 或百度爬虫",
       "expected_output": "Agent 运行 `keygeo logs ./access.log --top 10`，严格区分实时检索爬虫（高亮 `Bytespider`/`Baiduspider`/`OAI-SearchBot` 等 403/429 告警）、对话即时访问、纯训练爬虫（说明封禁训练爬虫不影响实时检索引用）与真实 AI Referrer 引流。",
+      "files": []
+    },
+    {
+      "id": 7,
+      "prompt": "我们的新 GEO 官网上线一周了，帮我分析压缩日志 ./access.log.gz，对照 ./sitemap.xml 和 ./robots.txt 看看 AI 抓了哪些页面、有没有伪造爬虫，顺便出一份可以直接发团队看的 HTML 可视化报告",
+      "expected_output": "Agent 运行 `keygeo logs ./access.log.gz --sitemap ./sitemap.xml --robots ./robots.txt --html ./ai-report.html --json`（默认离线零网络请求；仅在站点有 CDN 且出现 `cdnHint` 时提示改用 `--cdn`，不擅自联网做 DNS 核验除非用户要求）。输出聚焦 WAF 拦截、官方 CIDR 核验结论、Sitemap 未抓取高优先页面、水线对流图/内容偏好象限图要点（提醒勿误删“AI 偏爱干货页”），并如实告知 App 丢失 Referer 导致引荐数为下限、国内部分厂商未公开独立爬虫与 IP 段。",
       "files": []
     }
   ]

@@ -1,4 +1,4 @@
-# keygeo-cli — 免费开源的 GEO 检测工具 & CLI / MCP Server（v0.3.1）
+# keygeo-cli — 免费开源的 GEO 检测工具 & CLI / MCP Server（v0.4.0）
 
 **免费开源的 GEO 检测工具（GEO 免费检测工具 / AI SEO 与生成式引擎优化 CLI、本地 `stdio` MCP 服务与 Agent Skill）**
 无需注册、纯本地运行、零大模型 Token 消耗，一键检测企业官网能否被 **豆包、DeepSeek、Kimi、通义千问、文心一言、腾讯元宝、小红书点点** 以及 **ChatGPT、Perplexity、Gemini、Claude、百度与 Google** 正常抓取、读懂与引用。
@@ -42,7 +42,7 @@
 
 市面上很多 GEO 检测脚本只看英文 `robots.txt` 和 `llms.txt`，很容易漏掉中文站与出海站真正导致「搜不到、引不到」的致命问题：
 
-| 检查场景 | `keygeo-cli` 本地开源版（v0.3.1） | 常见单页英文检测脚本 |
+| 检查场景 | `keygeo-cli` 本地开源版（v0.4.0） | 常见单页英文检测脚本 |
 |---|---|---|
 | **官网 32 项 AI 可读性体检**（抓取阻断、CSR 空壳、`noindex`、结构化数据、实体信号） | ✅ 支持单页、核心 5 页抽查（`--pages 5`）、离线 `--file` 直检与 CI 门禁（`--fail-on p0`） | 仅检查少量基础字段 |
 | **8 项中文搜索与内容基础补充体检 + 百度 Spider 规范**（RSA/ECDSA 证书含 TLS 1.2 回退、百度验证 404 冲突、内容资产层厚度、正文大 `iframe`、占位/跨页重复标题与显示宽度提示、URL 规范、`dateUpdate`、实体字段完整度、统计脚本、前 1024 字节 `charset`） | ✅ 与官网在线版全端同源 + 保守防焦虑分级 + `actionableIssues` 改法与影响面 | ❌ 无 |
@@ -50,7 +50,7 @@
 | **AI 发现清单同步检查**（首页改版后核对 `llms.txt` 与 `sitemap.xml` 是否漂移） | ✅ 自动比对口径与更新日期 | ❌ 无 |
 | **发版一键推送搜索引擎**（IndexNow + 百度普通收录 API） | ✅ `keygeo push` 干跑预览 + 自动脱敏正式推送 | ❌ 无 |
 | **中文内容防拒审与可引用性自检**（知乎 / CSDN / 掘金 / 公众号 / 小红书 13 项检查） | ✅ `keygeo review`（仅提示不拦截） | ❌ 无 |
-| **AI 爬虫与真实 AI 引流日志分析**（严格区分实时检索爬虫 vs 训练爬虫 vs 真实进站） | ✅ `keygeo logs` 流式解析大日志 | ❌ 无 |
+| **AI 爬虫与真实 AI 引流日志分析**（184 个爬虫证据分级 + 30 份官方 CIDR 离线验真 + 31 个 AI 平台引荐 + `.gz` 解压 + Sitemap/robots 对账 + 水线对流图/内容偏好四象限 HTML 报告） | ✅ `keygeo logs` 流式解析 + `--html` 单文件可视化报告 | ❌ 无 |
 | **本地 `stdio` MCP + Agent Skill + `evals.json`**（统一 `err_class` 报错分层） | ✅ 内置 5 个无状态本地工具 + 确认修复协议 | ❌ 无 |
 
 ---
@@ -110,11 +110,17 @@ node dist/cli.mjs review ./post.md --brand "青禾智企" --identity community_p
 node dist/cli.mjs review ./note.md --brand "青禾智企" --platform xiaohongshu --queries "企业协同软件 选型,私有化部署"
 ```
 
-### 5. 流式 AI 爬虫与 AI 引流日志分析（`keygeo logs`）
+### 5. 流式 AI 爬虫与 AI 引流日志分析 + 单文件可视化报告（`keygeo logs`）
 
 ```bash
+# 基础流式分析（支持 Nginx/Apache/Caddy/IIS/Cloudflare JSON 与 .gz 压缩日志）
 node dist/cli.mjs logs ./access.log --top 10
-node dist/cli.mjs logs ./cloudflare-logpush.ndjson --json
+
+# 官网上线后 7 天完整复盘：叠加 Sitemap 覆盖率、robots 违规检查，一键输出单文件交互 HTML 报告（水线对流图 + 内容偏好象限图）
+node dist/cli.mjs logs ./access.log.gz --cdn --sitemap ./sitemap.xml --robots ./robots.txt --html ./ai-report.html
+
+# 导出结构化 JSON（可直接导入 KeyGEO 控制台「效果复盘 → AI 带来的访问」本地可视化渲染）
+node dist/cli.mjs logs ./cloudflare-logpush.ndjson --json > ai-logs.json
 ```
 
 ---
@@ -160,6 +166,6 @@ node dist/cli.mjs logs ./cloudflare-logpush.ndjson --json
 - **GEO 与 AI SEO 优化指南**：https://www.keygeo.cn/geo-guide
 - **GEO 优化公司选型与免费检测报告说明**：https://www.keygeo.cn/geo-report
 
-## License
+## License & Third-Party Data
 
-[MIT](./LICENSE) © 2026 上海青禾创想科技有限公司（青禾创想 KeyGEO）
+[MIT](./LICENSE) © 2026 上海青禾创想科技有限公司（青禾创想 KeyGEO） · 公开爬虫与官方 IP 段数据来源见 [THIRD_PARTY.md](./THIRD_PARTY.md)

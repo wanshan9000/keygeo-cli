@@ -1,10 +1,10 @@
 ---
 name: keygeo
-version: 0.3.1
-description: Run local Chinese GEO (Generative Engine Optimization) checks with keygeo-cli — 32-item website AI readability audit + unified 8-item China SEO & content supplemental checks (Baidu RSA/ECDSA TLS with dual-cert fallback, Baidu verification 404 conflict, content layer depth, display-width title CTR guidance, dateUpdate, entity schema completeness, analytics tracking, llms.txt/sitemap drift) + Baidu Spider HTML rules (large iframe P0, placeholder/duplicate title, URL hygiene, early charset), offline --file HTML check, internal link scanning (keygeo links), actionableIssues repair confirmation protocol, err_class(user/system) error classification, multi-engine IndexNow + Baidu API push, 13-item Chinese community anti-rejection draft review, and streaming Nginx/Cloudflare AI crawler & AI referrer log analysis.
+version: 0.4.0
+description: Run local Chinese GEO (Generative Engine Optimization) checks with keygeo-cli — 32-item website AI readability audit + unified 8-item China SEO & content supplemental checks + Baidu Spider HTML rules, offline --file HTML check, internal link scanning (keygeo links), actionableIssues repair confirmation protocol, err_class(user/system) error classification, multi-engine IndexNow + Baidu API push, 13-item Chinese community anti-rejection draft review, and streaming Nginx/Apache/Caddy/IIS/Cloudflare (.log/.gz) AI crawler & AI referrer log analysis (184 crawlers with official CIDR offline verification, 31 AI platforms, sitemap coverage, robots.txt violations, and standalone HTML waterline/quadrant visual report).
 ---
 
-# KeyGEO Local GEO Skill (`keygeo-cli` v0.3.1)
+# KeyGEO Local GEO Skill (`keygeo-cli` v0.4.0)
 
 Open-sourced under the MIT License by **青禾创想 KeyGEO（上海青禾创想科技有限公司）** · https://www.keygeo.cn · https://github.com/wanshan9000/keygeo-cli
 
@@ -20,7 +20,19 @@ Open-sourced under the MIT License by **青禾创想 KeyGEO（上海青禾创想
 3. **To inspect or export internal links before submission**: run `keygeo links <file.html|url> --base https://example.com/ --out ./urls.txt` (or MCP `keygeo_extract_links`) to separate same-site links, cross-site links, and non-canonical URLs (uppercase paths / tracking parameters).
 4. **After deploying a release**: run `keygeo push https://example.com/sitemap.xml --indexnow --baidu` (dry-run by default; add `--submit` ONLY after explicit user confirmation).
 5. **Before publishing articles to Chinese communities** (知乎 / CSDN / 掘金 / 微信公众号 / 小红书): run `keygeo review ./draft.md --brand "<品牌名>"` (advisory only, never blocks publishing).
-6. **When diagnosing AI crawler 403 blocks or AI referrer traffic**: run `keygeo logs ./access.log --top 10`.
+6. **Post-launch 7-day website AI telemetry inspection (or diagnosing WAF 403 blocks / AI referrer traffic)**: run `keygeo logs ./access.log --sitemap ./sitemap.xml --robots ./robots.txt --html ./ai-report.html` (supports `.gz`, add `--cdn` when behind CDN, add `--verify-dns` only when explicitly requesting rDNS lookup).
+
+## Post-Launch 7-Day Website AI Telemetry SOP
+
+When auditing a newly launched or updated official website / GEO static site:
+1. Run `keygeo check https://example.com --pages 5 --json` to confirm zero P0 static readability issues.
+2. Run `keygeo logs <access.log|access.log.gz> --sitemap <sitemap.xml> --robots <robots.txt> --html ./ai-report.html --json` (pass `--cdn` if the site sits behind Cloudflare/CDN and logs `X-Forwarded-For`).
+3. Summarize findings clearly without leaking raw visitor IPs:
+   - **WAF 403/429 alerts** on real-time search/user crawlers (action: whitelist in WAF/CDN; do NOT panic over blocked pure training crawlers).
+   - **Verification & CDN hint**: distinguish official CIDR-verified hits, suspected fake crawlers, and CDN node IP misattribution (`cdnHint: true` -> advise adding `$http_x_forwarded_for` and `--cdn`).
+   - **Sitemap coverage & never-crawled pages**: prioritize high human-view pages that AI has never crawled yet.
+   - **Waterline inflow & Content Preference Quadrant**: highlight "AI 偏爱干货页" (high AI crawl, modest human PV — warn NOT to delete) vs. "人类热看页" (high human PV, low AI crawl — inspect JS/image lock-in or internal links).
+   - **Honest caveats**: native AI apps often strip Referer headers, so AI referral counts are lower bounds; several domestic vendors have not published official standalone crawler UAs or complete CIDR lists.
 
 ## Confirmation-First Repair Protocol (`actionableIssues`)
 
